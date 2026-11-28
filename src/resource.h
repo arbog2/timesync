@@ -64,5 +64,84 @@
 
 /* 桌面水印 */
 #define IDC_CHECK_WATERMARK      1057
+#define IDC_EDIT_WM_TEXT         1058
+#define IDC_LABEL_WM_TEXT        1059
+#define IDC_LABEL_WM_SIZE        1060
+#define IDC_EDIT_WM_SIZE         1061
+#define IDC_LABEL_WM_OPACITY     1062
+#define IDC_EDIT_WM_OPACITY      1063
+#define IDC_CHECK_WM_ONTOP       1064
+
+/* 标签页 */
+#define IDC_TAB                  1070
+
+/* 网络防护（禁止打开网络设置） */
+#define IDC_GROUP_NETLOCK        1071
+#define IDC_CHECK_NETLOCK        1072
+#define IDC_CHECK_NETLOCK_UI     1073
+#define IDC_CHECK_NETLOCK_HIDE   1074
+#define IDC_CHECK_NETLOCK_REEN   1075
+#define IDC_CHECK_NETLOCK_REST   1076
+#define IDC_LABEL_NETLOCK_STATUS 1077
+#define IDC_LABEL_NETLOCK_LAST   1078
+#define IDC_BTN_NETLOCK_APPLY    1079
+#define IDC_BTN_NETLOCK_REMOVE   1080
+#define IDC_BTN_NETLOCK_REFRESH  1081
+#define IDC_LABEL_NETLOCK_HINT   1082
+#define IDC_LABEL_NETLOCK_STAT   1083
+
+/* 机房管理：主窗口入口 + 教师端管理窗口 */
+#define IDC_BTN_LMS               1084
+#define IDC_LMS_LIST              1090
+#define IDC_LMS_STAT              1091
+#define IDC_LMS_BTN_ROSTER        1092
+#define IDC_LMS_BTN_CFG           1093
+#define IDC_LMS_BTN_TIMESRC       1094
+#define IDC_LMS_BTN_LOCALCFG      1095
+#define IDC_LMS_MSG_TITLE         1096
+#define IDC_LMS_MSG_BODY          1097
+#define IDC_LMS_MSG_ACK           1098
+#define IDC_LMS_BTN_SEND_SEL      1099
+#define IDC_LMS_BTN_SEND_ALL      1100
+#define IDC_LMS_MSG_STAT          1101
+#define IDC_LMS_CLS               1102
+#define IDC_LMS_DEADLINE          1103
+#define IDC_LMS_BTN_ATT_START     1104
+#define IDC_LMS_BTN_ATT_STOP      1105
+#define IDC_LMS_BTN_EXPORT        1106
+#define IDC_LMS_ATT_STAT          1107
+#define IDC_LMS_EVENT             1108
+#define IDC_LMS_BTN_REFRESH       1109
+#define IDC_LMS_CLS_LBL           1110
+#define IDC_LMS_DEADLINE_LBL      1111
+#define IDC_LMS_MIN_LBL           1112
+#define IDC_LMS_MSG_TITLE_LBL     1113
+#define IDC_LMS_MSG_BODY_LBL      1114
+#define IDC_LMS_BTN_PASTE         1115
+#define IDC_LMS_BTN_CLASS_SWITCH  1116
+
+/* 教师端三页签 */
+#define IDC_LMS_TAB               1200
+#define IDC_LMS_PAGE_ATT          1201
+#define IDC_LMS_PAGE_STU          1202
+#define IDC_LMS_PAGE_SYS          1203
+#define IDC_LMS_STU_LIST          1204
+#define IDC_LMS_STU_FILTER        1205
+#define IDC_LMS_STU_STAT          1206
+#define IDC_LMS_STU_CLS_LBL       1207
+#define IDC_LMS_BTN_STU_ADD       1208
+#define IDC_LMS_BTN_STU_EDIT      1209
+#define IDC_LMS_BTN_STU_DEL       1210
+#define IDC_LMS_STU_HINT          1211
+#define IDC_LMS_SYS_GROUP         1212
+
+/* 学生编辑对话框 */
+#define IDC_STU_E_CLS             1220
+#define IDC_STU_E_SID             1221
+#define IDC_STU_E_NAME            1222
+#define IDC_STU_E_IP              1223
+#define IDC_STU_E_SEAT            1224
+#define IDC_STU_E_SAVE            1225
+#define IDC_STU_E_CANCEL          1226
 
 #endif /* RESOURCE_H */

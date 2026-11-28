@@ -24,6 +24,9 @@
 #include "watermark.h"
 #include "cguard.h"
 #include "trayguard.h"
+#include "netguard.h"
+#include "lms_studentcfg.h"
+#include "lms_notify.h"
 
 // ---- 内部状态 ----
 static config_t*     s_cfg = NULL;
@@ -59,6 +62,30 @@ typedef struct { HWND hwnd; bool enable; DWORD result; DWORD err; } startup_job_
 static volatile LONG s_startupBusy = 0;
 
 static volatile LONG s_svcBusy = 0;
+
+/* ---- 标签页布局：页面号、控件注册表、页面原点 ----
+   声明放在这里（而不是 build_ui 旁边），因为 refresh_service_status /
+   refresh_ntp_status 要用 s_curPage 判断"这些按钮当前该不该显示"。
+
+   控件仍然全部是主窗口的直接子窗口：整个文件里到处是 GetDlgItem(hwnd, IDC_xxx)，
+   挂到子页窗口上会让它们全部失效。代价是切换页要自己 ShowWindow，
+   并且任何"按状态显隐"的逻辑都要再叠一层页面判断。 */
+enum { PAGE_SYNC = 0, PAGE_SERVICE, PAGE_NETLOCK, PAGE_SECURITY,
+       PAGE_STARTUP, PAGE_WATERMARK, PAGE_TOOLS, PAGE_COUNT };
+#define PAGE_FIXED (-1)          /* 底部固定条：任何页都显示 */
+
+#define TAB_X 12
+#define TAB_Y 8
+#define TAB_W 616
+#define TAB_H 372
+
+typedef struct { HWND h; int page; } ctrl_rec_t;
+static ctrl_rec_t s_ctrls[160];
+static int  s_ctrlCount = 0;
+static int  s_pageOX = 0, s_pageOY = 0;   /* 内容区相对窗口原点的偏移 */
+static int  s_curPage = PAGE_SYNC;
+static HWND s_hTab = NULL;
+static int  s_buildPage = PAGE_FIXED;     /* 建控件时的当前页 */
 
 /* 提权 --once 子进程的结果文件与轮询状态（仅 UI 线程访问） */
 static WCHAR s_onceResult[MAX_PATH] = L"";
@@ -188,18 +215,11 @@ static void do_edit_config_gui(void) {
         WCHAR wdir[MAX_PATH]=L""; wcscpy(wdir, wpath);
         WCHAR* bs = wcsrchr(wdir, L'\\');
         if (bs) { *bs=L'\0'; CreateDirectoryW(wdir, NULL); }
-        // 生成最小可用配置由 config_write_sample 也可，但此处由 window 负责
-        // 注意：必须用字节模式 "w" 写 UTF-8，不能用 "w, ccs=UTF-8"——后者会在文件头
-        // 写入 EF BB BF BOM，而 BOM 会让首行 "[server]" 变成 "\xEF\xBB\xBF[server]"。
-        // config.c 现在也能容忍 BOM，但这里从源头避免更干净。
-        FILE* f=NULL; _wfopen_s(&f, wpath, L"w");
-        if (f) {
-            fprintf(f, "[server]\naddress = \"192.168.1.100\"\nport = 123\n\n");
-            fprintf(f, "[sync]\ninterval_minutes = 60\nretry_seconds = 10\ntimeout_ms = 2000\n");
-            fprintf(f, "max_offset_ms = 5000\nmin_offset_ms = 200\nforce_enabled = true\nforce_flag = true\nsync_on_start = true\n");
-            fprintf(f, "\n[service]\nenabled = false\n\n[log]\nfile_enabled = true\nfile_path = \"C:\\\\ProgramData\\\\LANTimeSync\\\\time_sync.log\"\nlevel = \"info\"\n");
-            fclose(f);
-        }
+        /* 和启动时自动生成用同一份模板，避免两处配置内容不一致。
+           路径仍是 s_cfgPath（exe 同目录的 student.ini），不写到别处。 */
+        char apath[MAX_PATH * 2] = "";
+        w_to_utf8(wpath, apath, (int)sizeof(apath));
+        config_write_default(apath, ROLE_STUDENT);
     }
     HINSTANCE r = ShellExecuteW(NULL, L"open", wpath, NULL, NULL, SW_SHOWNORMAL);
     if ((INT_PTR)r <= 32) ShellExecuteW(NULL, L"open", L"notepad.exe", wpath, NULL, SW_SHOWNORMAL);
@@ -590,6 +610,7 @@ static void tray_show_menu(HWND hwnd) {
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, 3003, L"查看日志");
     AppendMenuW(m, MF_STRING, 3005, L"编辑配置");
+    AppendMenuW(m, MF_STRING, 3008, L"机房设置");
     AppendMenuW(m, MF_STRING, 3006, L"关于");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, 3007, L"退出");
@@ -613,12 +634,131 @@ static void tray_show_menu(HWND hwnd) {
             if (auth_is_set() && !auth_prompt_verify(hwnd)) break;
             window_bring_to_front(hwnd); break;
         }
+        case 3008: {
+            if (auth_is_set() && !auth_prompt_verify(hwnd)) break;
+            lms_studentcfg_open(hwnd, s_cfg, s_cfgPath);
+            break;
+        }
         case 3006: do_about_gui(); break;
         case 3007:
             PostMessageW(hwnd, WM_COMMAND, IDC_BTN_EXIT, 0);
             break;
         default: break;
     }
+}
+
+// ---- 网络防护：界面逻辑 ----
+/* 子开关只有总开关打开时才有意义：置灰比"勾了但不生效"清楚得多 */
+static void netlock_sync_enable_state(HWND hwnd) {
+    BOOL on = IsDlgButtonChecked(hwnd, IDC_CHECK_NETLOCK) == BST_CHECKED;
+    EnableWindow(GetDlgItem(hwnd, IDC_CHECK_NETLOCK_UI),   on);
+    EnableWindow(GetDlgItem(hwnd, IDC_CHECK_NETLOCK_HIDE), on);
+    EnableWindow(GetDlgItem(hwnd, IDC_CHECK_NETLOCK_REEN), on);
+    EnableWindow(GetDlgItem(hwnd, IDC_CHECK_NETLOCK_REST), on);
+    EnableWindow(GetDlgItem(hwnd, IDC_BTN_NETLOCK_APPLY),  on);
+    EnableWindow(GetDlgItem(hwnd, IDC_BTN_NETLOCK_REMOVE), on);
+}
+
+/* 只用一次快照去填三行文本。netguard_status 会实时读注册表，
+   所以提权子进程刚写完策略，这里 1 秒内就能看到"已锁住"。 */
+static void refresh_netlock_status(HWND hwnd) {
+    netguard_status_t st;
+    netguard_status(&st);
+
+    const WCHAR* pol;
+    if (st.policy) {
+        /* 光有 HKLM 那份不够：ADMX 里这组策略是 class="User"，面板读的是用户级那份。
+           分开显示，免得"写着已锁住、面板照旧能禁用"这种状态没人能看出差在哪。 */
+        if (st.owned) {
+            if (st.hklm && st.hkuser)       pol = L"策略：已锁住（机器 + 当前用户，本程序写入）";
+            else if (st.hkuser)             pol = L"策略：仅当前用户生效（机器级被拒，需管理员）";
+            else                            pol = L"策略：仅机器级在位（用户级未写入，面板不会变灰）";
+        } else {
+            pol = L"策略：已存在（不是本程序写的，未做改动）";
+        }
+    } else {
+        pol = L"策略：未生效";
+    }
+    SetWindowTextW(GetDlgItem(hwnd, IDC_LABEL_NETLOCK_STATUS), pol);
+
+    WCHAR buf[512];
+    /* 守护没跑时（总开关关着、或服务还没装）状态缓存里没有网卡统计，
+       这里补一次只读探测——否则这一行永远是"0 张"，看着像探测坏了。 */
+    int adapters = st.adapters, disabled = st.disabled;
+    if (!st.running) netguard_probe(&adapters, &disabled);
+    _snwprintf(buf, 512, L"网卡：%d 张，其中 %d 张被禁用 ｜ 已恢复禁用 %d 次 ｜ 已还原配置 %d 次 ｜ 本机守护：%s",
+               adapters, disabled, st.recoveries, st.drifts,
+               st.running ? L"运行中" : L"未运行");
+    buf[511] = L'\0';
+    SetWindowTextW(GetDlgItem(hwnd, IDC_LABEL_NETLOCK_STAT), buf);
+
+    WCHAR wlast[256] = L"";
+    if (st.last[0]) utf8_to_w(st.last, wlast, 256);
+    _snwprintf(buf, 512, L"最近事件：%s", wlast[0] ? wlast : L"（无）");
+    buf[511] = L'\0';
+    SetWindowTextW(GetDlgItem(hwnd, IDC_LABEL_NETLOCK_LAST), buf);
+}
+
+/* 把这一页的五个复选框写回配置并落盘。
+   守护线程每 15 秒回读配置文件，服务进程用的又是它自己那份内存配置，
+   所以只改内存不落盘等于"只在当前进程里看起来生效"。 */
+static bool netlock_store(HWND hwnd) {
+    config_t nc;
+    util_state_lock();
+    nc = *s_cfg;
+    util_state_unlock();
+    nc.netlock_enabled       = IsDlgButtonChecked(hwnd, IDC_CHECK_NETLOCK)      == BST_CHECKED;
+    nc.netlock_block_ui      = IsDlgButtonChecked(hwnd, IDC_CHECK_NETLOCK_UI)   == BST_CHECKED;
+    nc.netlock_hide_settings = IsDlgButtonChecked(hwnd, IDC_CHECK_NETLOCK_HIDE) == BST_CHECKED;
+    nc.netlock_reenable      = IsDlgButtonChecked(hwnd, IDC_CHECK_NETLOCK_REEN) == BST_CHECKED;
+    nc.netlock_restore_cfg   = IsDlgButtonChecked(hwnd, IDC_CHECK_NETLOCK_REST) == BST_CHECKED;
+    util_state_lock();
+    *s_cfg = nc;
+    util_state_unlock();
+    if (!config_save(s_cfg, s_cfgPath)) {
+        LOG_WARN("netlock: config_save failed");
+        return false;
+    }
+    cguard_note_saved(s_cfgPath);
+    return true;
+}
+
+/* 写策略要管理员权限：以 runas 再起一个自己（--netlock-apply / --netlock-remove）。
+   不等待子进程：状态由 1 秒定时器回读，界面不会被 UAC 卡住。 */
+static void netlock_launch(HWND hwnd, const WCHAR* mode) {
+    WCHAR exe[MAX_PATH] = L"";
+    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return;
+    WCHAR wcfg[MAX_PATH] = L"";
+    utf8_to_w(s_cfgPath, wcfg, MAX_PATH);
+
+    WCHAR params[MAX_PATH * 2 + 64];
+    _snwprintf(params, MAX_PATH * 2 + 64, L"%s --config \"%s\"", mode, wcfg);
+    params[MAX_PATH * 2 + 63] = L'\0';
+
+    SHELLEXECUTEINFOW ei;
+    ZeroMemory(&ei, sizeof ei);
+    ei.cbSize       = sizeof ei;
+    ei.fMask        = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    ei.lpVerb       = L"runas";
+    ei.lpFile       = exe;
+    ei.lpParameters = params;
+    ei.nShow        = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&ei)) {
+        DWORD e = GetLastError();
+        if (e == ERROR_CANCELLED) {
+            /* 用户点了"否"：不是错误，但策略确实没写，界面要能看出来 */
+            LOG_INFO("netlock: elevation cancelled by user (%ls)", mode);
+            SetWindowTextW(GetDlgItem(hwnd, IDC_LABEL_NETLOCK_LAST),
+                           L"最近事件：提权被取消，策略未改动");
+        } else {
+            LOG_WARN("netlock: ShellExecuteEx(runas) failed err=%lu", e);
+            SetWindowTextW(GetDlgItem(hwnd, IDC_LABEL_NETLOCK_LAST),
+                           L"最近事件：提权失败，策略未改动");
+        }
+        return;
+    }
+    if (ei.hProcess) CloseHandle(ei.hProcess);
+    LOG_INFO("netlock: launched %ls", mode);
 }
 
 // ---- 配置读写到界面 ----
@@ -636,6 +776,23 @@ static void ui_load_from_cfg(HWND hwnd) {
     CheckDlgButton(hwnd, IDC_CHECK_SYNCONSTART, s_cfg->sync_on_start ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd, IDC_CHECK_LOGENABLED, s_cfg->log_enabled ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd, IDC_CHECK_WATERMARK, s_cfg->watermark_enabled ? BST_CHECKED : BST_UNCHECKED);
+
+    /* 水印细节 */
+    utf8_to_w(s_cfg->watermark_text, w, 512);
+    SetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_WM_TEXT), w);
+    _snwprintf(w, 64, L"%d", s_cfg->watermark_size);
+    SetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_WM_SIZE), w);
+    _snwprintf(w, 64, L"%d", s_cfg->watermark_opacity);
+    SetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_WM_OPACITY), w);
+    CheckDlgButton(hwnd, IDC_CHECK_WM_ONTOP, s_cfg->watermark_on_top ? BST_CHECKED : BST_UNCHECKED);
+
+    /* 网络防护 */
+    CheckDlgButton(hwnd, IDC_CHECK_NETLOCK,      s_cfg->netlock_enabled ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHECK_NETLOCK_UI,   s_cfg->netlock_block_ui ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHECK_NETLOCK_HIDE, s_cfg->netlock_hide_settings ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHECK_NETLOCK_REEN, s_cfg->netlock_reenable ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHECK_NETLOCK_REST, s_cfg->netlock_restore_cfg ? BST_CHECKED : BST_UNCHECKED);
+    netlock_sync_enable_state(hwnd);
 }
 
 static bool ui_save_to_cfg(HWND hwnd) {
@@ -669,6 +826,35 @@ static bool ui_save_to_cfg(HWND hwnd) {
     nc.allow_large_offset = IsDlgButtonChecked(hwnd, IDC_CHECK_ALLOWLARGE)==BST_CHECKED;
     nc.sync_on_start = IsDlgButtonChecked(hwnd, IDC_CHECK_SYNCONSTART)==BST_CHECKED;
     nc.log_enabled = IsDlgButtonChecked(hwnd, IDC_CHECK_LOGENABLED)==BST_CHECKED;
+
+    /* 水印细节：文字/字高/不透明度/层级 */
+    GetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_WM_TEXT), w, 512);
+    w_to_utf8(w, nc.watermark_text, (int)sizeof(nc.watermark_text));
+    nc.watermark_enabled = IsDlgButtonChecked(hwnd, IDC_CHECK_WATERMARK)==BST_CHECKED;
+    nc.watermark_on_top  = IsDlgButtonChecked(hwnd, IDC_CHECK_WM_ONTOP)==BST_CHECKED;
+    GetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_WM_SIZE), w, 64);
+    {
+        int v = w_to_int(w, nc.watermark_size);
+        /* 字号/不透明度都直接进窗口绘制，越界值会画出天量字或全透明，
+           在界面这一层就夹住，别指望下游每处都校验 */
+        if (v < 0)   v = 0;
+        if (v > 400) v = 400;
+        nc.watermark_size = v;
+    }
+    GetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_WM_OPACITY), w, 64);
+    {
+        int v = w_to_int(w, nc.watermark_opacity);
+        if (v < 0)   v = 0;
+        if (v > 255) v = 255;
+        nc.watermark_opacity = v;
+    }
+
+    /* 网络防护 */
+    nc.netlock_enabled       = IsDlgButtonChecked(hwnd, IDC_CHECK_NETLOCK)==BST_CHECKED;
+    nc.netlock_block_ui      = IsDlgButtonChecked(hwnd, IDC_CHECK_NETLOCK_UI)==BST_CHECKED;
+    nc.netlock_hide_settings = IsDlgButtonChecked(hwnd, IDC_CHECK_NETLOCK_HIDE)==BST_CHECKED;
+    nc.netlock_reenable      = IsDlgButtonChecked(hwnd, IDC_CHECK_NETLOCK_REEN)==BST_CHECKED;
+    nc.netlock_restore_cfg   = IsDlgButtonChecked(hwnd, IDC_CHECK_NETLOCK_REST)==BST_CHECKED;
     // 日志路径与配置文件固定使用默认路径，不再由界面输入
     {
         config_t def; config_init_defaults(&def);
@@ -682,7 +868,9 @@ static bool ui_save_to_cfg(HWND hwnd) {
     util_state_unlock();
     // 保存到文件
     if (!config_save(s_cfg, s_cfgPath)) {
-        WCHAR msg[600]; _snwprintf(msg,600,L"保存配置失败：\n%hs\n\n若路径在 ProgramData，请以管理员身份运行。", s_cfgPath);
+        WCHAR wpath[MAX_PATH * 2];
+        utf8_to_w(s_cfgPath, wpath, MAX_PATH * 2);
+        WCHAR msg[600]; _snwprintf(msg,600,L"保存配置失败：\n%ls\n\n若路径在 ProgramData，请以管理员身份运行。", wpath);
         show_err(msg, L"保存失败");
         return false;
     }
@@ -692,6 +880,13 @@ static bool ui_save_to_cfg(HWND hwnd) {
        否则老师刚改的配置可能在 3 分钟后被守卫当成"外部篡改"回滚掉。 */
     cguard_note_saved(s_cfgPath);
     LOG_INFO("config saved via GUI to %s", s_cfgPath);
+    /* 水印文字/字号/透明度/层级都在水印页上，保存后立刻重画，
+       不用重启程序去猜有没有生效。 */
+    watermark_apply(GetModuleHandleW(NULL), s_cfg);
+    /* 网络防护的开关也在这里落盘：勾上之后本进程内的守护线程立即接管，
+       已经被禁用的网卡在 1 秒内被拉回来（服务在跑时由服务那份守护负责）。 */
+    if (s_cfg->netlock_enabled) netguard_start(s_cfg, s_cfgPath);
+    refresh_netlock_status(hwnd);
     return true;
 }
 
@@ -793,10 +988,15 @@ static void refresh_service_status(HWND hwnd) {
     BOOL running   = (st == SVC_RUNNING);
     BOOL stopped   = (st == SVC_STOPPED);
 
-    ShowWindow(GetDlgItem(hwnd, IDC_BTN_SVC_INSTALL),   (!installed) ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(hwnd, IDC_BTN_SVC_UNINSTALL), installed ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(hwnd, IDC_BTN_SVC_START),     stopped ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(hwnd, IDC_BTN_SVC_STOP),      running ? SW_SHOW : SW_HIDE);
+    /* 互斥的一对按钮：装/卸、启/停 只留一个。这里必须再叠一层"当前是不是
+       服务页"的判断——refresh_service_status 由 1 秒定时器驱动，它一旦把
+       SW_SHOW 打给页 1 的按钮，那些按钮就会跑到页 0 的状态组上面去，
+       看起来像界面画错了。 */
+    BOOL onSvcPage = (s_curPage == PAGE_SERVICE);
+    ShowWindow(GetDlgItem(hwnd, IDC_BTN_SVC_INSTALL),   (onSvcPage && !installed) ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(hwnd, IDC_BTN_SVC_UNINSTALL), (onSvcPage && installed) ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(hwnd, IDC_BTN_SVC_START),     (onSvcPage && stopped)   ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(hwnd, IDC_BTN_SVC_STOP),      (onSvcPage && running)   ? SW_SHOW : SW_HIDE);
 
     // 开机自启动：服务已安装时置灰（服务自带自启动，无需 Run 键）
     HWND hAuto = GetDlgItem(hwnd, IDC_CHECK_AUTOSTART);
@@ -837,8 +1037,9 @@ static void refresh_ntp_status(HWND hwnd) {
     else wcscpy(hint, L"");
     SetWindowTextW(GetDlgItem(hwnd, IDC_LABEL_NTP_HINT), hint);
 
-    ShowWindow(GetDlgItem(hwnd, IDC_BTN_NTP_ENABLE),  (!enabled) ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(hwnd, IDC_BTN_NTP_DISABLE), enabled ? SW_SHOW : SW_HIDE);
+    BOOL onSvcPage2 = (s_curPage == PAGE_SERVICE);
+    ShowWindow(GetDlgItem(hwnd, IDC_BTN_NTP_ENABLE),  (onSvcPage2 && !enabled) ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(hwnd, IDC_BTN_NTP_DISABLE), (onSvcPage2 && enabled)  ? SW_SHOW : SW_HIDE);
 }
 static DWORD WINAPI ntp_worker_thread(LPVOID param) {
     ntp_job_t* job = (ntp_job_t*)param;
@@ -1132,20 +1333,43 @@ static void refresh_status(HWND hwnd){
 }
 
 // ---- 布局 ----
+static HWND ui_place(HWND c, int x, int y) {
+    if (!c) return c;
+    if (s_buildPage != PAGE_FIXED)
+        SetWindowPos(c, NULL, x + s_pageOX, y + s_pageOY, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (s_ctrlCount < (int)(sizeof(s_ctrls) / sizeof(s_ctrls[0]))) {
+        s_ctrls[s_ctrlCount].h    = c;
+        s_ctrls[s_ctrlCount].page = s_buildPage;
+        s_ctrlCount++;
+    }
+    return c;
+}
+
+static void show_page(int idx) {
+    if (idx < 0 || idx >= PAGE_COUNT) return;
+    s_curPage = idx;
+    for (int i = 0; i < s_ctrlCount; i++) {
+        if (!s_ctrls[i].h || !IsWindow(s_ctrls[i].h)) continue;
+        int p = s_ctrls[i].page;
+        ShowWindow(s_ctrls[i].h, (p == idx || p == PAGE_FIXED) ? SW_SHOW : SW_HIDE);
+    }
+}
+
 static HWND create_label(HWND parent, int id, const WCHAR* text, int x,int y,int w,int h){
     HWND c = CreateWindowW(L"STATIC", text, WS_CHILD|WS_VISIBLE, x,y,w,h, parent, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
     SendMessageW(c, WM_SETFONT, (WPARAM)s_hFont, TRUE);
-    return c;
+    return ui_place(c, x, y);
 }
 static HWND create_edit(HWND parent, int id, int x,int y,int w,int h){
     HWND c = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL, x,y,w,h, parent, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
     SendMessageW(c, WM_SETFONT, (WPARAM)s_hFont, TRUE);
-    return c;
+    return ui_place(c, x, y);
 }
 static HWND create_button(HWND parent, int id, const WCHAR* text, int x,int y,int w,int h, DWORD style){
     HWND c = CreateWindowW(L"BUTTON", text, WS_CHILD|WS_VISIBLE|style, x,y,w,h, parent, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
     SendMessageW(c, WM_SETFONT, (WPARAM)s_hFont, TRUE);
-    return c;
+    return ui_place(c, x, y);
 }
 static HWND create_check(HWND parent, int id, const WCHAR* text, int x,int y,int w,int h){
     return create_button(parent, id, text, x,y,w,h, BS_AUTOCHECKBOX);
@@ -1153,89 +1377,183 @@ static HWND create_check(HWND parent, int id, const WCHAR* text, int x,int y,int
 static HWND create_group(HWND parent, int id, const WCHAR* text, int x,int y,int w,int h){
     HWND c = CreateWindowW(L"BUTTON", text, WS_CHILD|WS_VISIBLE|BS_GROUPBOX, x,y,w,h, parent, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
     SendMessageW(c, WM_SETFONT, (WPARAM)s_hFont, TRUE);
-    return c;
+    return ui_place(c, x, y);
 }
 
 static void build_ui(HWND hwnd){
     ensure_font(hwnd);
-    // 整体留白 12
-    int W=640, H=520;
-    (void)W; (void)H;
-    // 组：状态
-    create_group(hwnd, IDC_GROUP_STATUS, L"状态", 12, 8, 616, 96);
-    create_label(hwnd, IDC_LABEL_STATUS,  L"状态：--",  24, 28, 590, 16);
-    create_label(hwnd, IDC_LABEL_LASTSYNC,L"上次同步：--", 24, 48, 300, 16);
-    create_label(hwnd, IDC_LABEL_NEXTSYNC,L"下次同步：--", 340, 48, 260, 16);
-    create_label(hwnd, IDC_LABEL_OFFSET,  L"偏移：--", 24, 68, 160, 16);
-    create_label(hwnd, IDC_LABEL_RTT,     L"RTT：--",  200,68, 160, 16);
-    create_button(hwnd, IDC_BTN_SYNC_NOW, L"立即同步", 460, 64, 100, 26, BS_PUSHBUTTON);
 
-    // 组：配置（日志路径与配置文件路径固定使用默认值，不在界面展示）
-    create_group(hwnd, IDC_GROUP_CONFIG, L"配置", 12, 112, 616, 140);
-    int y=130;
-    create_label(hwnd, IDC_LABEL_SERVER, L"服务器地址", 24, y, 80, 16);
-    create_edit(hwnd, IDC_EDIT_SERVER, 108, y-2, 260, 20);
-    create_label(hwnd, IDC_LABEL_PORT, L"端口", 380, y, 36, 16);
-    create_edit(hwnd, IDC_EDIT_PORT, 420, y-2, 70, 20);
-    y+=24;
-    create_label(hwnd, IDC_LABEL_INTERVAL, L"同步周期", 24, y, 70, 16);
-    create_edit(hwnd, IDC_EDIT_INTERVAL, 100, y-2, 60, 20);
-    create_label(hwnd, -1, L"分钟", 164, y, 36, 16);
-    create_label(hwnd, IDC_LABEL_RETRY, L"重试", 210, y, 36, 16);
-    create_edit(hwnd, IDC_EDIT_RETRY, 250, y-2, 50, 20);
-    create_label(hwnd, -1, L"秒", 304, y, 24, 16);
-    create_label(hwnd, IDC_LABEL_TIMEOUT, L"超时", 340, y, 36, 16);
-    create_edit(hwnd, IDC_EDIT_TIMEOUT, 380, y-2, 60, 20);
-    create_label(hwnd, -1, L"ms", 444, y, 30, 16);
-    y+=24;
-    create_label(hwnd, IDC_LABEL_MAXOFF, L"阈值 max", 24, y, 70, 16);
-    create_edit(hwnd, IDC_EDIT_MAXOFF, 100, y-2, 60, 20);
-    create_label(hwnd, -1, L"ms", 164, y, 30, 16);
-    create_label(hwnd, IDC_LABEL_MINOFF, L"min", 200, y, 30, 16);
-    create_edit(hwnd, IDC_EDIT_MINOFF, 234, y-2, 60, 20);
-    create_label(hwnd, -1, L"ms", 298, y, 30, 16);
-    create_check(hwnd, IDC_CHECK_FORCE, L"强制模式", 340, y, 90, 16);
-    create_check(hwnd, IDC_CHECK_ALLOWLARGE, L"允许跨年校时", 440, y, 120, 16);
-    y+=20;
-    create_check(hwnd, IDC_CHECK_SYNCONSTART, L"启动即同步", 24, y, 110, 16);
-    create_check(hwnd, IDC_CHECK_LOGENABLED, L"启用日志", 150, y, 90, 16);
-    y+=24;
-    create_button(hwnd, IDC_BTN_SAVE, L"应用并保存", 24, y, 110, 24, BS_PUSHBUTTON);
-    create_button(hwnd, IDC_BTN_RELOAD, L"重载配置", 144, y, 90, 24, BS_PUSHBUTTON);
-    create_button(hwnd, IDC_BTN_EDIT_CONFIG, L"用记事本编辑", 244, y, 120, 24, BS_PUSHBUTTON);
+    /* 标签页本身：先建，用它的内容区算出页面原点 */
+    s_hTab = CreateWindowExW(0, WC_TABCONTROLW, L"",
+                             WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                             TAB_X, TAB_Y, TAB_W, TAB_H,
+                             hwnd, (HMENU)(INT_PTR)IDC_TAB,
+                             GetModuleHandleW(NULL), NULL);
+    SendMessageW(s_hTab, WM_SETFONT, (WPARAM)s_hFont, TRUE);
+    {
+        static const WCHAR* titles[PAGE_COUNT] = {
+            L"时间同步", L"系统服务", L"网络防护",
+            L"安全", L"启动", L"水印", L"快捷"
+        };
+        for (int i = 0; i < PAGE_COUNT; i++) {
+            TCITEMW it;
+            ZeroMemory(&it, sizeof it);
+            it.mask    = TCIF_TEXT;
+            it.pszText = (LPWSTR)titles[i];
+            TabCtrl_InsertItem(s_hTab, i, &it);
+        }
+        RECT rc;
+        rc.left = TAB_X; rc.top = TAB_Y;
+        rc.right = TAB_X + TAB_W; rc.bottom = TAB_Y + TAB_H;
+        TabCtrl_AdjustRect(s_hTab, FALSE, &rc);   /* 得到"显存区"：去掉页签与边框 */
+        s_pageOX = rc.left;
+        s_pageOY = rc.top;
+    }
 
-    // 组：系统服务（配置区压缩后整体上移）
-    create_group(hwnd, IDC_GROUP_SERVICE, L"系统服务", 12, 270, 616, 64);
-    create_label(hwnd, IDC_LABEL_SVC_STATUS, L"服务状态：检测中…", 24, 290, 220, 16);
-    create_label(hwnd, IDC_LABEL_SVC_HINT, L"", 24, 310, 420, 16);
-    create_button(hwnd, IDC_BTN_SVC_INSTALL,   L"安装为系统服务", 460, 286, 130, 26, BS_PUSHBUTTON);
-    create_button(hwnd, IDC_BTN_SVC_UNINSTALL, L"卸载服务",       460, 286, 130, 26, BS_PUSHBUTTON);
-    create_button(hwnd, IDC_BTN_SVC_START,     L"启动服务",       460, 316, 62, 22, BS_PUSHBUTTON);
-    create_button(hwnd, IDC_BTN_SVC_STOP,      L"停止服务",       530, 316, 62, 22, BS_PUSHBUTTON);
+    /* ================= 页 0：时间同步 ================= */
+    s_buildPage = PAGE_SYNC;
+    create_group(hwnd, IDC_GROUP_STATUS, L"状态", 0, 0, 596, 96);
+    create_label(hwnd, IDC_LABEL_STATUS,  L"状态：--",  12, 20, 436, 16);
+    create_label(hwnd, IDC_LABEL_LASTSYNC,L"上次同步：--", 12, 40, 280, 16);
+    create_label(hwnd, IDC_LABEL_NEXTSYNC,L"下次同步：--", 300, 40, 280, 16);
+    create_label(hwnd, IDC_LABEL_OFFSET,  L"偏移：--", 12, 60, 150, 16);
+    create_label(hwnd, IDC_LABEL_RTT,     L"RTT：--",  170, 60, 150, 16);
+    create_button(hwnd, IDC_BTN_SYNC_NOW, L"立即同步", 460, 56, 120, 26, BS_PUSHBUTTON);
 
-    // 组：安全 / 启动 / 水印（三者都是"常驻与保护"性质的开关，合并成一组）
-    create_group(hwnd, -1, L"安全 · 启动 · 水印", 12, 342, 616, 48);
-    create_label(hwnd, IDC_LABEL_PWD_STATUS, auth_is_set() ? L"密码保护：已启用" : L"密码保护：未设置", 24, 360, 186, 16);
-    create_button(hwnd, IDC_BTN_SET_PWD,   L"设置密码", 218, 358, 84, 24, BS_PUSHBUTTON);
-    create_button(hwnd, IDC_BTN_CLEAR_PWD, L"清除密码", 308, 358, 84, 24, BS_PUSHBUTTON);
-    create_check(hwnd, IDC_CHECK_AUTOSTART, L"开机自启动", 402, 360, 100, 16);
-    create_check(hwnd, IDC_CHECK_WATERMARK, L"桌面水印", 512, 360, 90, 16);
+    create_group(hwnd, IDC_GROUP_CONFIG, L"配置", 0, 104, 596, 150);
+    int y = 122;
+    create_label(hwnd, IDC_LABEL_SERVER, L"服务器地址", 12, y, 80, 16);
+    create_edit(hwnd, IDC_EDIT_SERVER, 96, y-2, 260, 20);
+    create_label(hwnd, IDC_LABEL_PORT, L"端口", 368, y, 36, 16);
+    create_edit(hwnd, IDC_EDIT_PORT, 408, y-2, 70, 20);
+    y += 24;
+    create_label(hwnd, IDC_LABEL_INTERVAL, L"同步周期", 12, y, 70, 16);
+    create_edit(hwnd, IDC_EDIT_INTERVAL, 88, y-2, 60, 20);
+    create_label(hwnd, -1, L"分钟", 152, y, 36, 16);
+    create_label(hwnd, IDC_LABEL_RETRY, L"重试", 198, y, 36, 16);
+    create_edit(hwnd, IDC_EDIT_RETRY, 238, y-2, 50, 20);
+    create_label(hwnd, -1, L"秒", 292, y, 24, 16);
+    create_label(hwnd, IDC_LABEL_TIMEOUT, L"超时", 328, y, 36, 16);
+    create_edit(hwnd, IDC_EDIT_TIMEOUT, 368, y-2, 60, 20);
+    create_label(hwnd, -1, L"ms", 432, y, 30, 16);
+    y += 24;
+    create_label(hwnd, IDC_LABEL_MAXOFF, L"阈值 max", 12, y, 70, 16);
+    create_edit(hwnd, IDC_EDIT_MAXOFF, 88, y-2, 60, 20);
+    create_label(hwnd, -1, L"ms", 152, y, 30, 16);
+    create_label(hwnd, IDC_LABEL_MINOFF, L"min", 188, y, 30, 16);
+    create_edit(hwnd, IDC_EDIT_MINOFF, 222, y-2, 60, 20);
+    create_label(hwnd, -1, L"ms", 286, y, 30, 16);
+    create_check(hwnd, IDC_CHECK_FORCE, L"强制模式", 328, y, 90, 16);
+    create_check(hwnd, IDC_CHECK_ALLOWLARGE, L"允许跨年校时", 428, y, 120, 16);
+    y += 20;
+    create_check(hwnd, IDC_CHECK_SYNCONSTART, L"启动即同步", 12, y, 110, 16);
+    create_check(hwnd, IDC_CHECK_LOGENABLED, L"启用日志", 138, y, 90, 16);
 
-    // 组：本机时钟服务 (W32Time NTP Server)
-    create_group(hwnd, IDC_GROUP_NTPSERVER, L"本机时钟服务", 12, 398, 616, 64);
-    create_label(hwnd, IDC_LABEL_NTP_STATUS, L"本机时钟服务：检测中…", 24, 418, 260, 16);
-    create_label(hwnd, IDC_LABEL_NTP_HINT, L"", 24, 438, 340, 16);
-    create_button(hwnd, IDC_BTN_NTP_ENABLE,  L"开启时钟服务", 430, 414, 120, 26, BS_PUSHBUTTON);
-    create_button(hwnd, IDC_BTN_NTP_DISABLE, L"关闭时钟服务", 430, 414, 120, 26, BS_PUSHBUTTON);
-    create_button(hwnd, IDC_BTN_NTP_CHECK,   L"检测", 560, 414, 52, 26, BS_PUSHBUTTON);
+    /* ================= 页 1：系统服务 ================= */
+    s_buildPage = PAGE_SERVICE;
+    create_group(hwnd, IDC_GROUP_SERVICE, L"系统服务", 0, 0, 596, 96);
+    create_label(hwnd, IDC_LABEL_SVC_STATUS, L"服务状态：检测中…", 12, 20, 240, 16);
+    create_label(hwnd, IDC_LABEL_SVC_HINT, L"", 12, 42, 420, 16);
+    create_button(hwnd, IDC_BTN_SVC_INSTALL,   L"安装为系统服务", 440, 16, 144, 26, BS_PUSHBUTTON);
+    create_button(hwnd, IDC_BTN_SVC_UNINSTALL, L"卸载服务",       440, 16, 144, 26, BS_PUSHBUTTON);
+    create_button(hwnd, IDC_BTN_SVC_START,     L"启动服务",       440, 48, 68, 24, BS_PUSHBUTTON);
+    create_button(hwnd, IDC_BTN_SVC_STOP,      L"停止服务",       516, 48, 68, 24, BS_PUSHBUTTON);
 
-    // 组：快捷
-    create_group(hwnd, IDC_GROUP_ACTIONS, L"快捷", 12, 470, 616, 52);
-    create_button(hwnd, IDC_BTN_VIEW_LOG, L"查看日志", 24, 490, 90, 24, BS_PUSHBUTTON);
-    create_button(hwnd, IDC_BTN_OPEN_DIR, L"打开程序目录", 124, 490, 120, 24, BS_PUSHBUTTON);
-    create_button(hwnd, IDC_BTN_ABOUT, L"关于", 254, 490, 70, 24, BS_PUSHBUTTON);
-    create_button(hwnd, IDC_BTN_MINIMIZE, L"最小化到托盘", 420, 490, 110, 24, BS_PUSHBUTTON);
-    create_button(hwnd, IDC_BTN_EXIT, L"退出", 540, 490, 70, 24, BS_PUSHBUTTON);
+    /* 本机时钟服务 (W32Time NTP Server)
+       坐标是页内坐标：组框在 y=104，里面的控件要再往下挪 104（原来那套
+       绝对坐标里它们自带偏移，搬到页里必须显式加上，否则会画到上面
+       那个"系统服务"组里去）。 */
+    create_group(hwnd, IDC_GROUP_NTPSERVER, L"本机时钟服务", 0, 104, 596, 96);
+    create_label(hwnd, IDC_LABEL_NTP_STATUS, L"本机时钟服务：检测中…", 12, 128, 260, 16);
+    create_label(hwnd, IDC_LABEL_NTP_HINT, L"", 12, 150, 340, 16);
+    create_button(hwnd, IDC_BTN_NTP_ENABLE,  L"开启时钟服务", 410, 124, 120, 26, BS_PUSHBUTTON);
+    create_button(hwnd, IDC_BTN_NTP_DISABLE, L"关闭时钟服务", 410, 124, 120, 26, BS_PUSHBUTTON);
+    create_button(hwnd, IDC_BTN_NTP_CHECK,   L"检测", 540, 124, 44, 26, BS_PUSHBUTTON);
+
+    /* ================= 页 2：网络防护 ================= */
+    s_buildPage = PAGE_NETLOCK;
+    create_group(hwnd, IDC_GROUP_NETLOCK, L"网络防护（禁止打开网络设置）", 0, 0, 596, 300);
+    create_check(hwnd, IDC_CHECK_NETLOCK, L"启用网络防护", 12, 22, 240, 18);
+    create_check(hwnd, IDC_CHECK_NETLOCK_UI,
+                 L"禁止启用/禁用网卡、禁止改网卡属性（写系统策略）", 30, 46, 420, 18);
+    create_check(hwnd, IDC_CHECK_NETLOCK_HIDE,
+                 L"同时隐藏「设置」里的网络页（Win10/11）", 30, 68, 420, 18);
+    create_check(hwnd, IDC_CHECK_NETLOCK_REEN,
+                 L"网卡被禁用后自动启用回来", 30, 90, 420, 18);
+    create_check(hwnd, IDC_CHECK_NETLOCK_REST,
+                 L"IP/掩码/网关/DNS 被改后按快照还原（会打断 DHCP 续租，默认关）", 30, 112, 540, 18);
+    create_label(hwnd, IDC_LABEL_NETLOCK_STATUS, L"策略：读取中…", 12, 142, 560, 16);
+    create_label(hwnd, IDC_LABEL_NETLOCK_STAT,   L"网卡：--", 12, 162, 560, 16);
+    create_label(hwnd, IDC_LABEL_NETLOCK_LAST,   L"最近事件：（无）", 12, 182, 560, 16);
+    create_label(hwnd, IDC_LABEL_NETLOCK_HINT,
+                 L"勾选后立即写系统策略，需要管理员权限；装成系统服务后由服务常驻守护，关掉本界面也生效。",
+                 12, 206, 570, 16);
+    create_label(hwnd, -1,
+                 L"原理性上限：安全模式、PE、另一个管理员账户都可以绕过；物理拔网线拦不住。",
+                 12, 226, 570, 16);
+    create_button(hwnd, IDC_BTN_NETLOCK_APPLY,   L"立即锁住", 12, 256, 110, 26, BS_PUSHBUTTON);
+    create_button(hwnd, IDC_BTN_NETLOCK_REMOVE,  L"解除锁定", 132, 256, 110, 26, BS_PUSHBUTTON);
+    create_button(hwnd, IDC_BTN_NETLOCK_REFRESH, L"刷新状态", 252, 256, 100, 26, BS_PUSHBUTTON);
+
+    /* ================= 页 3：安全 ================= */
+    s_buildPage = PAGE_SECURITY;
+    create_group(hwnd, -1, L"密码保护", 0, 0, 596, 120);
+    create_label(hwnd, IDC_LABEL_PWD_STATUS,
+                 auth_is_set() ? L"密码保护：已启用" : L"密码保护：未设置", 12, 24, 300, 16);
+    create_button(hwnd, IDC_BTN_SET_PWD,   L"设置密码", 12, 52, 110, 26, BS_PUSHBUTTON);
+    create_button(hwnd, IDC_BTN_CLEAR_PWD, L"清除密码", 132, 52, 110, 26, BS_PUSHBUTTON);
+    create_label(hwnd, -1,
+                 L"设置后，退出程序、打开主界面、修改配置都需要先输入密码。",
+                 12, 88, 560, 16);
+
+    /* ================= 页 4：启动 ================= */
+    s_buildPage = PAGE_STARTUP;
+    create_group(hwnd, -1, L"启动方式", 0, 0, 596, 120);
+    create_check(hwnd, IDC_CHECK_AUTOSTART, L"开机自启动", 12, 24, 200, 18);
+    create_label(hwnd, -1,
+                 L"未安装系统服务时，用登录计划任务拉起托盘程序（会请求一次管理员权限）。",
+                 12, 54, 560, 16);
+    create_label(hwnd, -1,
+                 L"已安装系统服务时，服务本身开机自启，这里的勾选会自动置灰。",
+                 12, 76, 560, 16);
+
+    /* ================= 页 5：水印 ================= */
+    s_buildPage = PAGE_WATERMARK;
+    create_group(hwnd, -1, L"桌面水印", 0, 0, 596, 210);
+    create_check(hwnd, IDC_CHECK_WATERMARK, L"启用桌面水印", 12, 22, 200, 18);
+    create_label(hwnd, IDC_LABEL_WM_TEXT, L"水印文字", 12, 50, 70, 16);
+    create_edit(hwnd, IDC_EDIT_WM_TEXT, 88, 48, 300, 20);
+    create_label(hwnd, -1, L"留空 = 本机机器名", 396, 50, 180, 16);
+    create_label(hwnd, IDC_LABEL_WM_SIZE, L"字高", 12, 78, 70, 16);
+    create_edit(hwnd, IDC_EDIT_WM_SIZE, 88, 76, 70, 20);
+    create_label(hwnd, -1, L"像素，0 = 按分辨率自动", 166, 78, 200, 16);
+    create_label(hwnd, IDC_LABEL_WM_OPACITY, L"不透明度", 12, 106, 70, 16);
+    create_edit(hwnd, IDC_EDIT_WM_OPACITY, 88, 104, 70, 20);
+    create_label(hwnd, -1, L"0-255，255 = 完全不透明", 166, 106, 220, 16);
+    create_check(hwnd, IDC_CHECK_WM_ONTOP,
+                 L"永远置顶（不勾＝贴桌面，只在桌面可见，不挡软件）", 12, 136, 460, 18);
+    create_label(hwnd, -1, L"改完点下面的「应用并保存」立即生效。", 12, 168, 480, 16);
+
+    /* ================= 页 6：快捷 ================= */
+    s_buildPage = PAGE_TOOLS;
+    create_group(hwnd, IDC_GROUP_ACTIONS, L"快捷", 0, 0, 596, 120);
+    create_button(hwnd, IDC_BTN_VIEW_LOG, L"查看日志", 12, 24, 100, 26, BS_PUSHBUTTON);
+    create_button(hwnd, IDC_BTN_OPEN_DIR, L"打开程序目录", 122, 24, 120, 26, BS_PUSHBUTTON);
+    create_button(hwnd, IDC_BTN_EDIT_CONFIG, L"用记事本编辑配置", 252, 24, 150, 26, BS_PUSHBUTTON);
+    create_button(hwnd, IDC_BTN_LMS, L"机房设置", 412, 24, 100, 26, BS_PUSHBUTTON);
+    create_button(hwnd, IDC_BTN_ABOUT, L"关于", 522, 24, 74, 26, BS_PUSHBUTTON);
+    create_button(hwnd, IDC_BTN_MINIMIZE, L"最小化到托盘", 12, 62, 120, 26, BS_PUSHBUTTON);
+    create_button(hwnd, IDC_BTN_EXIT, L"退出程序", 142, 62, 100, 26, BS_PUSHBUTTON);
+    create_label(hwnd, -1, L"退出前若设了密码保护，需要先验证密码。", 252, 68, 330, 16);
+
+    /* ================= 底部固定条（任何页都显示） ================= */
+    s_buildPage = PAGE_FIXED;
+    create_button(hwnd, IDC_BTN_SAVE,   L"应用并保存", 12, 388, 110, 26, BS_PUSHBUTTON);
+    create_button(hwnd, IDC_BTN_RELOAD, L"重载配置",   132, 388, 100, 26, BS_PUSHBUTTON);
+    create_label(hwnd, -1, L"改动后点「应用并保存」才会落盘；关闭窗口只是收进托盘。",
+                 244, 394, 380, 16);
+
+    show_page(PAGE_SYNC);
 }
 
 // ---- 窗口过程 ----
@@ -1287,6 +1605,25 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
             // 首次进入后台静默检测一次，避免 1s 轮询里拉起 netsh 卡顿
             ntp_launch(hwnd, NTP_OP_CHECK);
             return 0;
+        case WM_NOTIFY: {
+            /* 标签页切换：TabCtrl 把通知发给父窗口，这里按页显隐控件。
+               不换成"每次销毁重建控件"是因为控件的输入内容（编辑框里正在
+               敲的数字）不该因为翻一下页就丢。 */
+            LPNMHDR nh = (LPNMHDR)lp;
+            if (nh && nh->idFrom == IDC_TAB && nh->code == TCN_SELCHANGE) {
+                int sel = TabCtrl_GetCurSel(s_hTab);
+                if (sel >= 0 && sel < PAGE_COUNT) {
+                    show_page(sel);
+                    if (sel == PAGE_NETLOCK) refresh_netlock_status(hwnd);
+                    /* 服务页的按钮是"装/卸、启/停 二选一"，由 refresh_* 决定
+                       显示哪一个；切回来时要立刻刷新一次，否则会空白到下一次
+                       定时器（最多 1 秒，但看起来像没反应）。 */
+                    if (sel == PAGE_SERVICE) { refresh_service_status(hwnd); refresh_ntp_status(hwnd); }
+                }
+                return 0;
+            }
+            break;
+        }
         case WM_COMMAND: {
             int id = LOWORD(wp);
             int code = HIWORD(wp);
@@ -1301,6 +1638,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
                     case IDC_BTN_VIEW_LOG: do_view_log_gui(); break;
                     case IDC_BTN_OPEN_DIR: do_open_dir_gui(); break;
                     case IDC_BTN_EDIT_CONFIG: do_edit_config_gui(); break;
+                    case IDC_BTN_LMS: {
+                        if (auth_is_set() && !auth_prompt_verify(hwnd)) break;
+                        lms_studentcfg_open(hwnd, s_cfg, s_cfgPath);
+                        break;
+                    }
                     case IDC_BTN_ABOUT: do_about_gui(); break;
                     case IDC_BTN_MINIMIZE: ShowWindow(hwnd, SW_HIDE); break;
                     case IDC_BTN_SVC_INSTALL:   do_svc_install_gui(hwnd); break;
@@ -1372,8 +1714,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
                         /* 一并落盘，否则下次启动又回到原设置，用户会以为开关没记住 */
                         if (!config_save(s_cfg, s_cfgPath)) {
                             WCHAR msg[600];
-                            _snwprintf(msg, 600, L"水印已%s，但保存配置失败：\n%hs\n\n重启后会回到原设置。",
-                                       on ? L"显示" : L"隐藏", s_cfgPath);
+                            WCHAR wpath[MAX_PATH * 2];
+                            utf8_to_w(s_cfgPath, wpath, MAX_PATH * 2);
+                            _snwprintf(msg, 600, L"水印已%s，但保存配置失败：\n%ls\n\n重启后会回到原设置。",
+                                       on ? L"显示" : L"隐藏", wpath);
                             msg[599] = L'\0';
                             show_err(msg, L"保存失败");
                         } else {
@@ -1387,6 +1731,59 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
                         ntp_launch(hwnd, NTP_OP_DISABLE); break;
                     }
                     case IDC_BTN_NTP_CHECK:   ntp_launch(hwnd, NTP_OP_CHECK); break;
+
+                    /* ---- 网络防护 ---- */
+                    case IDC_CHECK_NETLOCK: {
+                        bool on = IsDlgButtonChecked(hwnd, IDC_CHECK_NETLOCK)==BST_CHECKED;
+                        if (!netlock_store(hwnd)) {
+                            /* 存不下去就说明这次开关没生效，把界面改回真实状态，
+                               否则用户以为锁上了，重启后才发现是空的。 */
+                            CheckDlgButton(hwnd, IDC_CHECK_NETLOCK, on ? BST_UNCHECKED : BST_CHECKED);
+                            netlock_sync_enable_state(hwnd);
+                            show_err(L"保存配置失败，网络防护未改动。", L"保存失败");
+                            break;
+                        }
+                        netlock_sync_enable_state(hwnd);
+                        if (on) {
+                            /* 本进程先跑起守护（提权运行时立刻有效）；
+                               写策略要管理员，交给提权子进程。 */
+                            netguard_start(s_cfg, s_cfgPath);
+                            if (IsDlgButtonChecked(hwnd, IDC_CHECK_NETLOCK_UI)==BST_CHECKED)
+                                netlock_launch(hwnd, L"--netlock-apply");
+                        } else {
+                            /* 关掉必须"擦干净"：策略键留着，用户会找不到网络设置，
+                               这是这类功能最容易出的售后事故。服务在跑就交给服务
+                               （它 30 秒内自会清理，也不用弹 UAC）。 */
+                            svc_state_t st = service_query_state();
+                            if (st == SVC_RUNNING || st == SVC_START_PENDING)
+                                LOG_INFO("netlock: disabled, service will remove policy");
+                            else
+                                netlock_launch(hwnd, L"--netlock-remove");
+                        }
+                        refresh_netlock_status(hwnd);
+                        break;
+                    }
+                    case IDC_CHECK_NETLOCK_UI:
+                    case IDC_CHECK_NETLOCK_HIDE:
+                    case IDC_CHECK_NETLOCK_REEN:
+                    case IDC_CHECK_NETLOCK_REST: {
+                        netlock_store(hwnd);
+                        refresh_netlock_status(hwnd);
+                        break;
+                        }
+                    case IDC_BTN_NETLOCK_APPLY: {
+                        netlock_store(hwnd);
+                        netlock_launch(hwnd, L"--netlock-apply");
+                        break;
+                    }
+                    case IDC_BTN_NETLOCK_REMOVE: {
+                        if (MessageBoxW(hwnd, L"确定要解除网络防护吗？\n解除后学生可以自己禁用网卡、改网卡属性。",
+                                        L"确认", MB_YESNO|MB_ICONQUESTION)!=IDYES) break;
+                        netlock_store(hwnd);
+                        netlock_launch(hwnd, L"--netlock-remove");
+                        break;
+                    }
+                    case IDC_BTN_NETLOCK_REFRESH: refresh_netlock_status(hwnd); break;
                     default: break;
                 }
             }
@@ -1402,6 +1799,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
                     autostart_invalidate();
                 }
                 refresh_status(hwnd); refresh_service_status(hwnd);
+                /* 只有停在这一页时才去读注册表/设备状态：翻到别的页还每秒查
+                   一遍策略是白花的开销（SetupDi 枚举 + RegOpenKey）。 */
+                if (s_curPage == PAGE_NETLOCK) refresh_netlock_status(hwnd);
             }
             else if (wp==TIMER_TRAY_RETRY) {
                 if (s_trayAdded) KillTimer(hwnd, TIMER_TRAY_RETRY);
@@ -1426,6 +1826,13 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
             on_ntp_done(hwnd, op, job);
             return 0;
         }
+        case WM_LMS_NOTIFY:
+            lms_ui_handle((lms_ui_msg_t*)lp);
+            return 0;
+        case WM_LMS_CFG_APPLIED:
+            ui_load_from_cfg(hwnd);
+            refresh_service_status(hwnd);
+            return 0;
         case WM_STARTUP_DONE: {
             startup_job_t* job = (startup_job_t*)lp;
             on_startup_done(hwnd, job);
@@ -1493,7 +1900,7 @@ HWND window_create(HINSTANCE hInst, config_t* cfg, task_state_t* state,
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
 
-    int W=640, H=520;
+    int W=640, H=424;
     RECT rc={0,0,W,H};
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME, FALSE);
     int winW = rc.right-rc.left, winH = rc.bottom-rc.top;

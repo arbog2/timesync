@@ -1,0 +1,561 @@
+#define UNICODE
+#define _UNICODE
+
+#include <winsock2.h>
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+#include "lms_notify.h"
+#include "lms_agent.h"
+#include "lms_net.h"
+#include "util.h"
+
+#define IDC_CARD_TITLE  3001
+#define IDC_CARD_BODY   3002
+#define IDC_CARD_FOOT   3003
+#define IDC_CARD_BTN    3004
+#define IDC_CK_TITLE    3011
+#define IDC_CK_CLS      3012
+#define IDC_CK_NAME     3013
+#define IDC_CK_SID      3014
+#define IDC_CK_HINT     3015
+#define IDC_CK_BTN      3016
+
+#define MSG_CARD_W      400
+#define MSG_CARD_H      224
+#define CK_CARD_W       440
+#define CK_CARD_H       300
+
+static HWND s_main;
+static HINSTANCE s_hInst;
+static config_t* s_cfg;
+
+static HFONT s_fTitle;
+static HFONT s_fBody;
+static HFONT s_fBig;
+static HBRUSH s_brWhite;
+static HBRUSH s_brAccent;
+static HBRUSH s_brDim;
+static HPEN   s_penBorder;
+static HPEN   s_penAccent;
+
+static HWND s_layer;
+static HWND s_card;
+static unsigned s_msgId;
+static bool s_msgNeedAck;
+
+static HWND s_ckLayer;
+static HWND s_ckCard;
+static bool s_ckActive;
+static bool s_ckSubmitted;
+static bool s_ckDone;
+static DWORD s_ckDeadline;
+
+static lms_ui_msg_t s_queue[8];
+static int s_qn;
+static lms_ui_msg_t s_current;
+static bool s_hasCurrent;
+
+static void u2w(const char* s, WCHAR* out, int cap) {
+    out[0] = L'\0';
+    if (!s || cap <= 0) return;
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, out, cap);
+    out[cap - 1] = L'\0';
+}
+
+static void ensure_objects(void) {
+    if (s_brWhite) return;
+    int dpi = GetDeviceCaps(GetDC(NULL), LOGPIXELSY);
+    s_fTitle = CreateFontW(-MulDiv(12, dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                           CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+    s_fBody = CreateFontW(-MulDiv(10, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                          DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                          CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+    s_fBig = CreateFontW(-MulDiv(17, dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                         CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+    s_brWhite  = CreateSolidBrush(RGB(255, 255, 255));
+    s_brAccent = CreateSolidBrush(RGB(37, 99, 235));
+    s_brDim    = CreateSolidBrush(RGB(15, 23, 42));
+    s_penBorder = CreatePen(PS_SOLID, 1, RGB(209, 213, 219));
+    s_penAccent = CreatePen(PS_SOLID, 4, RGB(37, 99, 235));
+}
+
+static void paint_card(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+
+    FillRect(dc, &rc, s_brWhite);
+
+    HPEN oldPen = (HPEN)SelectObject(dc, s_penBorder);
+    HBRUSH oldBr = (HBRUSH)SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, 0, 0, rc.right, rc.bottom);
+
+    RECT accent = { 0, 0, rc.right, 4 };
+    FillRect(dc, &accent, s_brAccent);
+
+    SelectObject(dc, oldBr);
+    SelectObject(dc, oldPen);
+    EndPaint(hwnd, &ps);
+}
+
+/* ------------------------------------------------------------------ */
+/* 遮罩层：捕获所有点击，让学生除了卡片上的按钮按不了别处               */
+/* ------------------------------------------------------------------ */
+
+static LRESULT CALLBACK LayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        FillRect(dc, &rc, s_brDim);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_TIMER:
+        if (wp == 1) {
+            /* 500ms 重新置顶一次：别的程序也可能抢 topmost，
+               不抢回来学生就能点到下面。置顶后再把卡片抬到最前。 */
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            HWND card = s_ckActive ? s_ckCard : s_card;
+            if (card)
+                SetWindowPos(card, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+            if (s_ckActive && !s_ckDone && GetTickCount() > s_ckDeadline) {
+                /* 教师端崩溃/断线时的兜底：到点自动解锁，不能把学生永远锁在
+                   签到页上。教师端恢复后会看到缺勤。 */
+                LOG_WARN("lms-ui: checkin deadline reached, auto unlock");
+                lms_ui_handle(NULL);
+            }
+        }
+        return 0;
+    case WM_CLOSE:
+        return 0;
+    case WM_SYSCOMMAND:
+        if ((wp & 0xFFF0) == SC_CLOSE) return 0;
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_SYSKEYDOWN:
+    case WM_KEYDOWN:
+        return 0;   /* 吞掉 Alt+F4 / Esc / 回车 */
+    default:
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 消息卡片                                                            */
+/* ------------------------------------------------------------------ */
+
+static void close_msg_card(void);
+
+static void confirm_current(void) {
+    if (s_hasCurrent && s_msgId) lms_agent_ack(s_msgId);
+    close_msg_card();
+}
+
+static LRESULT CALLBACK MsgCardProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT:
+        paint_card(hwnd);
+        return 0;
+    case WM_CTLCOLORSTATIC:
+        SetBkMode((HDC)wp, TRANSPARENT);
+        return (LRESULT)s_brWhite;
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDC_CARD_BTN) { confirm_current(); return 0; }
+        return 0;
+    case WM_TIMER:
+        if (wp == 1) { close_msg_card(); }
+        return 0;
+    case WM_CLOSE:
+        return 0;
+    case WM_SYSCOMMAND:
+        if ((wp & 0xFFF0) == SC_CLOSE) return 0;
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_KEYDOWN:
+        if (wp == VK_RETURN) confirm_current();
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+static void show_next_msg(void);
+
+static void close_msg_card(void) {
+    if (s_card) { DestroyWindow(s_card); s_card = NULL; }
+    if (s_layer) { DestroyWindow(s_layer); s_layer = NULL; }
+    s_hasCurrent = false;
+    s_msgId = 0;
+    s_msgNeedAck = false;
+    show_next_msg();
+}
+
+static HWND create_layer(bool dim) {
+    int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (w <= 0) w = GetSystemMetrics(SM_CXSCREEN);
+    if (h <= 0) h = GetSystemMetrics(SM_CYSCREEN);
+
+    HWND hw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                              L"LMSBlockLayer", L"", WS_POPUP,
+                              x, y, w, h, NULL, NULL, s_hInst, NULL);
+    if (!hw) return NULL;
+    SetLayeredWindowAttributes(hw, 0, dim ? 150 : 1, LWA_ALPHA);
+    ShowWindow(hw, SW_SHOW);
+    SetTimer(hw, 1, 500, NULL);
+    return hw;
+}
+
+static void show_message(lms_ui_msg_t* m) {
+    ensure_objects();
+    s_current = *m;
+    s_hasCurrent = true;
+    s_msgId = m->id;
+    s_msgNeedAck = m->need_ack != 0;
+
+    /* 只有"需要确认"的消息才铺全屏遮罩；普通通知不该挡住学生操作 */
+    if (s_msgNeedAck) s_layer = create_layer(false);
+
+    RECT work;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    int x = work.right - MSG_CARD_W - 16;
+    int y = work.bottom - MSG_CARD_H - 16;
+    if (x < work.left) x = work.left;
+
+    s_card = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                             L"LMSNotifyCard", L"", WS_POPUP,
+                             x, y, MSG_CARD_W, MSG_CARD_H,
+                             NULL, NULL, s_hInst, NULL);
+    if (!s_card) { close_msg_card(); return; }
+
+    WCHAR wt[LMS_MAX_TITLE + 8], wb[LMS_MAX_BODY + 8], wf[128];
+    u2w(s_current.title[0] ? s_current.title : "教师消息", wt, (int)(sizeof(wt) / sizeof(wt[0])));
+    u2w(s_current.body, wb, (int)(sizeof(wb) / sizeof(wb[0])));
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    _snwprintf(wf, 128, L"来自教师机 · %02d:%02d", st.wHour, st.wMinute);
+    wf[127] = L'\0';
+
+    HWND hTitle = CreateWindowExW(0, L"STATIC", wt,
+        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        20, 16, MSG_CARD_W - 40, 26, s_card, (HMENU)(INT_PTR)IDC_CARD_TITLE, s_hInst, NULL);
+    HWND hBody = CreateWindowExW(0, L"STATIC", wb,
+        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        20, 48, MSG_CARD_W - 40, 104, s_card, (HMENU)(INT_PTR)IDC_CARD_BODY, s_hInst, NULL);
+    HWND hFoot = CreateWindowExW(0, L"STATIC", wf,
+        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        20, MSG_CARD_H - 46, 240, 20, s_card, (HMENU)(INT_PTR)IDC_CARD_FOOT, s_hInst, NULL);
+
+    SendMessageW(hTitle, WM_SETFONT, (WPARAM)s_fTitle, TRUE);
+    SendMessageW(hBody, WM_SETFONT, (WPARAM)s_fBody, TRUE);
+    SendMessageW(hFoot, WM_SETFONT, (WPARAM)s_fBody, TRUE);
+
+    if (s_msgNeedAck) {
+        HWND btn = CreateWindowExW(0, L"BUTTON", L"确  认",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            MSG_CARD_W - 116, MSG_CARD_H - 54, 96, 30,
+            s_card, (HMENU)(INT_PTR)IDC_CARD_BTN, s_hInst, NULL);
+        SendMessageW(btn, WM_SETFONT, (WPARAM)s_fBody, TRUE);
+    } else {
+        /* 普通通知不阻断，6 秒后自己消失 */
+        SetTimer(s_card, 1, 6000, NULL);
+    }
+
+    ShowWindow(s_card, SW_SHOW);
+    SetForegroundWindow(s_card);
+    SetWindowPos(s_card, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+static void show_next_msg(void) {
+    if (s_ckActive || s_hasCurrent || s_qn <= 0) return;
+    lms_ui_msg_t m = s_queue[0];
+    for (int i = 1; i < s_qn; i++) s_queue[i - 1] = s_queue[i];
+    s_qn--;
+    show_message(&m);
+}
+
+/* ------------------------------------------------------------------ */
+/* 签到锁屏                                                            */
+/* ------------------------------------------------------------------ */
+
+static void close_checkin(void);
+
+static LRESULT CALLBACK CkCardProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT:
+        paint_card(hwnd);
+        return 0;
+    case WM_CTLCOLORSTATIC:
+        SetBkMode((HDC)wp, TRANSPARENT);
+        return (LRESULT)s_brWhite;
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDC_CK_BTN) {
+            if (s_ckSubmitted || s_ckDone) return 0;
+            s_ckSubmitted = true;
+            EnableWindow(GetDlgItem(hwnd, IDC_CK_BTN), FALSE);
+            SetWindowTextW(GetDlgItem(hwnd, IDC_CK_BTN), L"提交中…");
+            SetWindowTextW(GetDlgItem(hwnd, IDC_CK_HINT), L"正在等待老师确认…");
+            lms_agent_checkin_req();
+            SetTimer(hwnd, 1, 10000, NULL);
+            return 0;
+        }
+        return 0;
+    case WM_TIMER:
+        if (wp == 1) {
+            KillTimer(hwnd, 1);
+            if (s_ckActive && !s_ckDone) {
+                s_ckSubmitted = false;
+                EnableWindow(GetDlgItem(hwnd, IDC_CK_BTN), TRUE);
+                SetWindowTextW(GetDlgItem(hwnd, IDC_CK_BTN), L"重新签到");
+                SetWindowTextW(GetDlgItem(hwnd, IDC_CK_HINT), L"老师端没有响应，请重试或联系老师");
+            }
+        } else if (wp == 2) {
+            KillTimer(hwnd, 2);
+            close_checkin();
+        }
+        return 0;
+    case WM_CLOSE:
+        return 0;
+    case WM_SYSCOMMAND:
+        if ((wp & 0xFFF0) == SC_CLOSE) return 0;
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_KEYDOWN:
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+static void close_checkin(void) {
+    if (s_ckCard) { DestroyWindow(s_ckCard); s_ckCard = NULL; }
+    if (s_ckLayer) { DestroyWindow(s_ckLayer); s_ckLayer = NULL; }
+    s_ckActive = false;
+    s_ckSubmitted = false;
+    s_ckDone = false;
+    s_ckDeadline = 0;
+    show_next_msg();
+}
+
+static void start_checkin(lms_ui_msg_t* m) {
+    ensure_objects();
+
+    /* 签到优先于消息：正在显示的消息退回队列，签完再弹 */
+    if (s_hasCurrent) {
+        if (s_qn < 8) s_queue[s_qn++] = s_current;
+        if (s_card) { DestroyWindow(s_card); s_card = NULL; }
+        if (s_layer) { DestroyWindow(s_layer); s_layer = NULL; }
+        s_hasCurrent = false;
+    }
+    if (s_card) { DestroyWindow(s_card); s_card = NULL; }
+    if (s_layer) { DestroyWindow(s_layer); s_layer = NULL; }
+
+    s_ckActive = true;
+    s_ckSubmitted = false;
+    s_ckDone = false;
+    s_ckDeadline = GetTickCount() + (DWORD)(m->deadline_sec > 0 ? m->deadline_sec : 1200) * 1000;
+
+    s_ckLayer = create_layer(true);
+
+    RECT work;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    int x = work.left + ((work.right - work.left) - CK_CARD_W) / 2;
+    int y = work.top + ((work.bottom - work.top) - CK_CARD_H) / 2;
+
+    s_ckCard = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                               L"LMSCheckinCard", L"", WS_POPUP,
+                               x, y, CK_CARD_W, CK_CARD_H,
+                               NULL, NULL, s_hInst, NULL);
+    if (!s_ckCard) { close_checkin(); return; }
+
+    WCHAR wcls[80], wname[80], wsid[80];
+    u2w(m->cls, wcls, 80);
+    u2w(m->name, wname, 80);
+    u2w(m->sid, wsid, 80);
+
+    HWND hT = CreateWindowExW(0, L"STATIC", L"课堂签到",
+        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        28, 22, 240, 32, s_ckCard, (HMENU)(INT_PTR)IDC_CK_TITLE, s_hInst, NULL);
+    SendMessageW(hT, WM_SETFONT, (WPARAM)s_fBig, TRUE);
+
+    WCHAR wtxt[256];
+    _snwprintf(wtxt, 256, L"班级：%s", wcls);
+    wtxt[255] = 0;
+    HWND h1 = CreateWindowExW(0, L"STATIC", wtxt, WS_CHILD | WS_VISIBLE | SS_LEFT,
+        28, 78, 380, 26, s_ckCard, (HMENU)(INT_PTR)IDC_CK_CLS, s_hInst, NULL);
+    SendMessageW(h1, WM_SETFONT, (WPARAM)s_fTitle, TRUE);
+
+    _snwprintf(wtxt, 256, L"姓名：%s", wname);
+    wtxt[255] = 0;
+    HWND h2 = CreateWindowExW(0, L"STATIC", wtxt, WS_CHILD | WS_VISIBLE | SS_LEFT,
+        28, 112, 380, 26, s_ckCard, (HMENU)(INT_PTR)IDC_CK_NAME, s_hInst, NULL);
+    SendMessageW(h2, WM_SETFONT, (WPARAM)s_fTitle, TRUE);
+
+    _snwprintf(wtxt, 256, L"学号：%s", wsid);
+    wtxt[255] = 0;
+    HWND h3 = CreateWindowExW(0, L"STATIC", wtxt, WS_CHILD | WS_VISIBLE | SS_LEFT,
+        28, 146, 380, 26, s_ckCard, (HMENU)(INT_PTR)IDC_CK_SID, s_hInst, NULL);
+    SendMessageW(h3, WM_SETFONT, (WPARAM)s_fTitle, TRUE);
+
+    HWND hHint = CreateWindowExW(0, L"STATIC", L"签到完成后才能继续操作",
+        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        28, 186, 380, 22, s_ckCard, (HMENU)(INT_PTR)IDC_CK_HINT, s_hInst, NULL);
+    SendMessageW(hHint, WM_SETFONT, (WPARAM)s_fBody, TRUE);
+
+    HWND btn = CreateWindowExW(0, L"BUTTON", L"签  到",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        28, 226, 160, 44, s_ckCard, (HMENU)(INT_PTR)IDC_CK_BTN, s_hInst, NULL);
+    SendMessageW(btn, WM_SETFONT, (WPARAM)s_fTitle, TRUE);
+
+    ShowWindow(s_ckCard, SW_SHOW);
+    SetForegroundWindow(s_ckCard);
+    SetWindowPos(s_ckCard, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+/* ------------------------------------------------------------------ */
+/* 对外                                                                */
+/* ------------------------------------------------------------------ */
+
+void lms_ui_init(HWND main, config_t* cfg, HINSTANCE hInst) {
+    s_main = main;
+    s_cfg = cfg;
+    s_hInst = hInst;
+    ensure_objects();
+
+    WNDCLASSW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.lpfnWndProc = LayerProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.lpszClassName = L"LMSBlockLayer";
+    wc.hbrBackground = NULL;
+    RegisterClassW(&wc);
+
+    ZeroMemory(&wc, sizeof(wc));
+    wc.lpfnWndProc = MsgCardProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.lpszClassName = L"LMSNotifyCard";
+    RegisterClassW(&wc);
+
+    ZeroMemory(&wc, sizeof(wc));
+    wc.lpfnWndProc = CkCardProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.lpszClassName = L"LMSCheckinCard";
+    RegisterClassW(&wc);
+}
+
+void lms_ui_handle(lms_ui_msg_t* m) {
+    if (!m) {
+        /* 签到超时的内部调用 */
+        if (s_ckActive) close_checkin();
+        return;
+    }
+
+    switch (m->kind) {
+    case LMS_UI_MSG:
+        if (s_ckActive || s_hasCurrent) {
+            if (s_qn < 8) s_queue[s_qn++] = *m;
+            else LOG_WARN("lms-ui: message queue full, dropping");
+        } else {
+            show_message(m);
+        }
+        break;
+
+    case LMS_UI_MSG_CLEAR: {
+        unsigned id = (unsigned)lms_msg_get_int(m->data, "id", 0);
+        if (s_hasCurrent && id && id == s_msgId) {
+            close_msg_card();
+        }
+        break;
+    }
+
+    case LMS_UI_CHECKIN_START:
+        if (s_ckActive) close_checkin();
+        start_checkin(m);
+        break;
+
+    case LMS_UI_CHECKIN_RESULT:
+        if (s_ckActive) {
+            if (m->ok) {
+                s_ckDone = true;
+                s_ckSubmitted = false;
+                SetWindowTextW(GetDlgItem(s_ckCard, IDC_CK_BTN), L"已签到");
+                EnableWindow(GetDlgItem(s_ckCard, IDC_CK_BTN), FALSE);
+                SetWindowTextW(GetDlgItem(s_ckCard, IDC_CK_HINT), L"签到成功，正在解锁…");
+                SetTimer(s_ckCard, 2, 1200, NULL);
+            } else {
+                s_ckSubmitted = false;
+                EnableWindow(GetDlgItem(s_ckCard, IDC_CK_BTN), TRUE);
+                SetWindowTextW(GetDlgItem(s_ckCard, IDC_CK_BTN), L"重新签到");
+                WCHAR wmsg[256] = L"签到失败，请联系老师";
+                if (m->body[0]) u2w(m->body, wmsg, 256);
+                SetWindowTextW(GetDlgItem(s_ckCard, IDC_CK_HINT), wmsg);
+            }
+        }
+        break;
+
+    case LMS_UI_CHECKIN_STOP:
+        if (s_ckActive) close_checkin();
+        break;
+
+    case LMS_UI_CFG_SET: {
+        char err[256] = "";
+        lms_agent_apply_cfg(m->data, err, sizeof(err));
+        lms_agent_ack_result(LMS_T_CFG_ACK, err[0] == '\0', err);
+        break;
+    }
+
+    case LMS_UI_GUARD_SET: {
+        char err[256] = "";
+        lms_agent_apply_guard(m->data, err, sizeof(err));
+        lms_agent_ack_result(LMS_T_GUARD_ACK, err[0] == '\0', err);
+        break;
+    }
+
+    default:
+        break;
+    }
+
+    free(m);
+}
+
+void lms_ui_shutdown(void) {
+    if (s_card) DestroyWindow(s_card);
+    if (s_layer) DestroyWindow(s_layer);
+    if (s_ckCard) DestroyWindow(s_ckCard);
+    if (s_ckLayer) DestroyWindow(s_ckLayer);
+    s_card = s_layer = s_ckCard = s_ckLayer = NULL;
+    s_qn = 0;
+    s_hasCurrent = false;
+    s_ckActive = false;
+
+    if (s_fTitle) DeleteObject(s_fTitle);
+    if (s_fBody) DeleteObject(s_fBody);
+    if (s_fBig) DeleteObject(s_fBig);
+    if (s_brWhite) DeleteObject(s_brWhite);
+    if (s_brAccent) DeleteObject(s_brAccent);
+    if (s_brDim) DeleteObject(s_brDim);
+    if (s_penBorder) DeleteObject(s_penBorder);
+    if (s_penAccent) DeleteObject(s_penAccent);
+    s_fTitle = s_fBody = s_fBig = NULL;
+    s_brWhite = s_brAccent = s_brDim = NULL;
+    s_penBorder = s_penAccent = NULL;
+}

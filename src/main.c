@@ -17,6 +17,10 @@
 #include "watermark.h"
 #include "cguard.h"
 #include "trayguard.h"
+#include "netguard.h"
+#include "lms_agent.h"
+#include "lms_guard.h"
+#include "lms_notify.h"
 
 static config_t     g_cfg;
 static char         g_cfgPath[MAX_PATH] = "";
@@ -34,9 +38,15 @@ static void print_usage(void) {
         "  timesync --once             one sync pass, print result, exit\n"
         "  timesync --config <file>    use an explicit config file\n"
         "  timesync --result <file>    (with --once) write the result to <file>\n"
+        "  timesync --netlock-apply    (elevated) apply the network-protection policy\n"
+        "  timesync --netlock-remove   (elevated) remove the policy we wrote\n"
+        "  timesync --netlock-fix      (elevated) re-enable adapters that got disabled\n"
+        "  timesync --netlock-selftest self-check the policy read/write logic (no admin needed)\n"
+        "  timesync --teacher          force teacher role (classroom console)\n"
+        "  timesync --student          force student role\n"
         "  timesync --help             this help\n"
         "\n"
-        "Config: <ProgramData>\\LANTimeSync\\config.ini or exe-dir config.ini\n"
+        "Config: student.ini next to the exe (auto-created if missing)\n"
     );
 }
 
@@ -52,6 +62,12 @@ void service_on_run(void) {
     LOG_INFO("service mode running");
     /* 服务同样要防配置被篡改：Session 0 里的服务才是真正持续校时的那一个 */
     cguard_init(g_cfgPath, &g_cfg);
+    /* 网络防护的守护必须在这个进程里跑：服务是 SYSTEM，写策略、启用网卡
+       都不需要提权，也是"关掉界面也仍然生效"的唯一保证。 */
+    if (g_cfg.netlock_enabled) netguard_start(&g_cfg, g_cfgPath);
+    /* 进程守护必须由服务来做：结束别的进程、拉起需要管理员权限的程序，
+       中完整性的托盘做不到。服务没装时托盘会兜底（权限受限）。 */
+    lms_guard_start(&g_cfg, g_cfgPath, true);
     /* 反向看门狗：托盘进程（用户会话里那个）被杀时把它拉回来。
        服务自己的失败恢复动作只保服务自己，这一层补上另一半。 */
     trayguard_start();
@@ -72,6 +88,10 @@ void service_on_run(void) {
     CloseHandle(th);
     /* 服务要停了：看门狗一起收掉，否则它会在服务停止后继续重启托盘 */
     trayguard_stop();
+    /* 网络防护守护也要停：它每 500ms 轮询设备树，不主动收会一直跑到
+       进程被强杀，日志里最后几行就可能丢。 */
+    netguard_stop();
+    lms_guard_stop();
     LOG_INFO("service mode exiting");
 }
 
@@ -132,9 +152,27 @@ static int run_as_tray(bool start_hidden) {
        服务模式（Session 0）不走到这里，水印由登录时的托盘伴随进程负责。 */
     watermark_apply(hInst, &g_cfg);
 
+    /* 服务没在跑时（便携/单机用法），网络防护只能由这个进程守护：
+       非提权时写策略/启用设备会失败并记 err=5，界面上的"立即锁住"
+       会提权跑一次 --netlock-apply 补上。服务在跑时两边都开着也无害——
+       守护动作是幂等的（策略本来就在、网卡本来就能用）。 */
+    if (g_cfg.netlock_enabled) netguard_start(&g_cfg, g_cfgPath);
+
+    /* 机房管理的学生端：连接 agent + 消息/签到 UI。
+       教师端是独立的 teacher.exe，本进程不再承担教师角色。
+       服务在跑时守护交给服务，托盘只在自己独占时才启一份。 */
+    lms_ui_init(hwnd, &g_cfg, hInst);
+    lms_agent_start(hwnd, &g_cfg, &g_state, g_cfgPath, hInst);
+    if (service_query_state() != SVC_RUNNING)
+        lms_guard_start(&g_cfg, g_cfgPath, false);
+
     int rc = window_message_loop(hwnd);
 
     watermark_destroy();
+    netguard_stop();
+    lms_agent_stop();
+    lms_guard_stop();
+    lms_ui_shutdown();
     service_set_stopping();
     /* 窗口已销毁，这里是进程退出前的收尾。worker 通常会在 1 秒内退出
        （循环里每秒检查一次停止标志）；只有恰好卡在一轮同步里才会更久，
@@ -190,6 +228,7 @@ int main(void) {
     char resultOverride[MAX_PATH] = "";
     bool delete_cfg = false; /* --temp-config: remove the --config file after load */
     bool start_hidden = false; // --tray / --startup：自启时只进托盘，不弹主窗口
+    bool wantTeacher = false;  // --teacher：提示改用 teacher.exe
     for (int i = 1; i < nArgs; i++) {
         char b[128] = "";
         /* 参数超过缓冲区时 WideCharToMultiByte 返回 0 且不写入任何内容；
@@ -204,8 +243,14 @@ int main(void) {
         else if (strcmp(b, "--service-start") == 0) mode = "service-start";
         else if (strcmp(b, "--service-stop") == 0)  mode = "service-stop";
         else if (strcmp(b, "--tray") == 0 || strcmp(b, "--startup") == 0 || strcmp(b, "--hidden") == 0) start_hidden = true;
+        else if (strcmp(b, "--teacher") == 0) wantTeacher = true;
+        else if (strcmp(b, "--student") == 0) { /* 兼容旧脚本，忽略 */ }
         else if (strcmp(b, "--ntp-enable") == 0) mode = "ntp-enable";
         else if (strcmp(b, "--ntp-disable") == 0) mode = "ntp-disable";
+        else if (strcmp(b, "--netlock-apply") == 0) mode = "netlock-apply";
+        else if (strcmp(b, "--netlock-remove") == 0) mode = "netlock-remove";
+        else if (strcmp(b, "--netlock-selftest") == 0) mode = "netlock-selftest";
+        else if (strcmp(b, "--netlock-fix") == 0) mode = "netlock-fix";
         else if (strcmp(b, "--config") == 0 && i + 1 < nArgs) {
             /* WideCharToMultiByte 空间不足时返回 0 且一个字节都不写。
                忽略返回值会让超过 MAX_PATH 的 --config 路径静默变成空串，
@@ -228,15 +273,29 @@ int main(void) {
     }
     LocalFree(argvW);
 
+    /* 教师端已经拆成 teacher.exe：这里明确告诉用户，而不是默默按学生端跑。 */
+    if (wantTeacher) {
+        MessageBoxW(NULL, L"教师端已拆分为独立程序，请运行 teacher.exe。",
+                    L"LAN Time Sync", MB_ICONINFORMATION);
+        WSACleanup();
+        return 1;
+    }
+
     /* 配置必须在任何模式分发之前加载：
        - 服务分支（--service）过去在 config_load 之前就 return，导致 g_cfg 全零
          （server="" port=0 timeout=0 interval=0），服务模式下永远无法同步、也不写日志；
        - --install-service / --uninstall-service 里的 LOG_* 过去同样没有日志句柄。
        这里只做一次小文件读取，耗时可忽略，不会影响 SCM 的启动超时。 */
     char cfgPath[MAX_PATH] = "";
-    config_default_path(cfgPath, sizeof(cfgPath));
-    if (cfgOverride[0])
+    bool cfgCreated = false;
+    if (cfgOverride[0]) {
         strncpy(cfgPath, cfgOverride, sizeof(cfgPath) - 1);
+        cfgPath[sizeof(cfgPath) - 1] = '\0';
+    } else {
+        /* 只认 exe 同目录的 student.ini；不存在就现场生成。
+           不再往 ProgramData 或其它目录放 INI。 */
+        config_resolve_local("student.ini", ROLE_STUDENT, cfgPath, sizeof(cfgPath), &cfgCreated);
+    }
 
     /* 在任何写操作之前把 %ProgramData%\LANTimeSync 建好并放开 ACL。
        日志默认就走这个目录，而开机时服务（SYSTEM）或 /RL HIGHEST 任务
@@ -248,28 +307,24 @@ int main(void) {
     util_ensure_program_dir();
 
     bool loaded = config_load(&cfg, cfgPath);
-    if (!loaded) {
-        char exe[MAX_PATH] = "";
-        GetModuleFileNameA(NULL, exe, sizeof(exe));
-        char* slash = strrchr(exe, '\\');
-        if (slash) {
-            *slash = '\0';
-            char alt[MAX_PATH] = "";
-            _snprintf(alt, sizeof(alt), "%s\\config.ini", exe);
-            if (config_load(&cfg, alt))
-                strncpy(cfgPath, alt, sizeof(cfgPath) - 1);
-        }
-    }
     /* temp config from the GUI runas helper: remove once loaded */
     if (delete_cfg && cfgOverride[0]) {
         WCHAR wdel[MAX_PATH] = L"";
         if (MultiByteToWideChar(CP_UTF8, 0, cfgOverride, -1, wdel, MAX_PATH - 1) > 0)
             DeleteFileW(wdel);
     }
+    bool cfgSaidTeacher = (cfg.role == ROLE_TEACHER);
+    cfg.role = ROLE_STUDENT;
     strncpy(g_cfgPath, cfgPath, sizeof(g_cfgPath) - 1);
     g_cfg = cfg;
 
     util_log_init(cfg.log_enabled ? cfg.log_file : NULL, cfg.log_level);
+    if (cfgCreated)
+        LOG_INFO("created default config next to exe: %s", cfgPath);
+    else if (!loaded)
+        LOG_WARN("config missing and cannot be created next to exe: %s (using defaults)", cfgPath);
+    if (cfgSaidTeacher)
+        LOG_WARN("config says role=teacher; this is the student build, use teacher.exe");
 
     /* SCM 启动的服务进程：必须在任何互斥体之前进入 dispatcher，
        否则会与 GUI 互斥导致启动失败（配置加载不涉及互斥体，放在此处是安全的） */
@@ -346,12 +401,47 @@ int main(void) {
         else LOG_INFO("ntp disabled");
         WSACleanup(); return ok ? 0 : (int)(err & 0x7FFFFFFFu);
     }
+
+    /* 网络防护：提权子进程。界面用 runas 拉起自己跑这两个模式，
+       写完就退（见 netguard_apply_now 的注释）。必须放在单实例互斥体
+       之前——GUI 占着 "Local\\LANTimeSync"，子进程走到那里会直接退出，
+       策略永远写不上。 */
+    if (mode && strcmp(mode, "netlock-apply") == 0) {
+        bool ok = netguard_apply_now(&cfg);
+        DWORD err = ok ? 0 : GetLastError();
+        if (ok)
+            LOG_INFO("netlock applied (block_ui=%d hide_settings=%d reenable=%d)",
+                     cfg.netlock_block_ui, cfg.netlock_hide_settings, cfg.netlock_reenable);
+        else
+            LOG_ERROR("netlock apply failed err=%lu (elevation required)", err);
+        WSACleanup(); return ok ? 0 : (int)(err & 0x7FFFFFFFu);
+    }
+    if (mode && strcmp(mode, "netlock-remove") == 0) {
+        bool ok = netguard_policy_remove();
+        DWORD err = ok ? 0 : GetLastError();
+        if (ok) LOG_INFO("netlock policy removed");
+        else    LOG_ERROR("netlock remove failed err=%lu", err);
+        WSACleanup(); return ok ? 0 : (int)(err & 0x7FFFFFFFu);
+    }
+    /* 自检：只在不碰真实策略位置的前提下验证写/删逻辑（真实位置要提权）。 */
+    if (mode && strcmp(mode, "netlock-selftest") == 0) {
+        bool ok = netguard_selftest();
+        WSACleanup(); return ok ? 0 : 1;
+    }
+    /* 提权代劳：把被禁用的网卡拉回来。界面/托盘是中完整性进程，改设备状态会被
+       拒（DIF_PROPERTYCHANGE → err=5），所以由守护线程 runas 拉起这个模式。 */
+    if (mode && strcmp(mode, "netlock-fix") == 0) {
+        bool ok = netguard_fix_now();
+        if (ok) LOG_INFO("netlock fix done");
+        else    LOG_WARN("netlock fix incomplete (elevation required?)");
+        WSACleanup(); return ok ? 0 : 1;
+    }
     // 提权子进程路径：ntp_enable/ntp_disable 内部会 runas 自身 --ntp-enable，
     // 实际的提权执行分支已经在上面处理；为了避免与托盘互斥，提权后直接执行 do_enable_steps
     // 的情形已在 ntpserver.c 内处理（is_elevated 分支），此处仅作为兜底
 
 
-    LOG_INFO("LAN Time Sync starting (server=%s:%d, service=%s, cfg=%s)",
+    LOG_INFO("LAN Time Sync starting (server=%s:%d, service=%s, role=student, cfg=%s)",
              cfg.server, cfg.port, cfg.service_enabled ? "yes" : "no", g_cfgPath);
 
     /* --once: short-lived sync helper (tray runas elevation). It must run */

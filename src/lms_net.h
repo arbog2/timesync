@@ -1,0 +1,66 @@
+#ifndef LMS_NET_H
+#define LMS_NET_H
+
+#include <winsock2.h>
+#include <windows.h>
+#include <stdbool.h>
+#include "lms_proto.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- 可增长字节缓冲 ----
+   收/发都用它：TCP 是字节流，一次 recv 不保证拿到完整帧，必须自己攒。 */
+typedef struct {
+    char* p;
+    int   len;
+    int   cap;
+} lms_buf_t;
+
+void lms_buf_init(lms_buf_t* b);
+void lms_buf_free(lms_buf_t* b);
+void lms_buf_clear(lms_buf_t* b);
+bool lms_buf_reserve(lms_buf_t* b, int need);
+bool lms_buf_append(lms_buf_t* b, const void* p, int n);
+bool lms_buf_appendf(lms_buf_t* b, const char* fmt, ...);
+void lms_buf_consume(lms_buf_t* b, int n);
+
+/* ---- 帧 ----
+   4 字节大端长度 + payload。push 一次写完整帧；pop 从缓冲头取一帧。 */
+bool lms_frame_push(lms_buf_t* out, const char* payload, int len);
+/* 1 = 取到一帧；0 = 还不够；-1 = 长度非法或输出缓冲太小 */
+int  lms_frame_pop(lms_buf_t* in, char* out, int cap);
+
+/* ---- 单条消息（TYPE + key=value 行）---- */
+typedef struct {
+    lms_buf_t b;
+} lms_msg_t;
+
+void lms_msg_init(lms_msg_t* m, const char* type);
+void lms_msg_add(lms_msg_t* m, const char* key, const char* val);
+void lms_msg_add_int(lms_msg_t* m, const char* key, long long v);
+void lms_msg_free(lms_msg_t* m);
+
+const char* lms_msg_type(const char* payload);
+bool lms_msg_get(const char* payload, const char* key, char* out, int cap);
+int  lms_msg_get_int(const char* payload, const char* key, int def);
+
+/* 值里的 \、\n、\r 需要转义，否则会破坏按行解析 */
+void lms_escape(const char* in, char* out, int cap);
+void lms_unescape(const char* in, char* out, int cap);
+
+/* ---- socket ---- */
+bool   lms_set_nonblock(SOCKET s);
+SOCKET lms_connect(const char* host, int port, int timeout_ms);
+/* 1 = 已全部写出；0 = 还有剩余（对端缓冲满）；-1 = 连接坏了 */
+int    lms_send_buf(SOCKET s, lms_buf_t* b);
+/* 1 = 读到了数据；0 = 暂无；-1 = 对端关闭或出错 */
+int    lms_recv_buf(SOCKET s, lms_buf_t* b);
+bool   lms_socket_error(SOCKET s);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LMS_NET_H */

@@ -1,12 +1,16 @@
 @echo off
 setlocal
 REM LANTimeSync build script - locates MSVC + Windows SDK and builds x64 release.
+REM Produces two executables:
+REM   bin\timesync.exe  student client (time sync + classroom agent)
+REM   bin\teacher.exe   teacher console (classroom management only)
 REM Portable: resolves every path from the script's own location (%~dp0).
 
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 set "OUT=%ROOT%\bin"
 set "EXE=%OUT%\timesync.exe"
+set "TEXE=%OUT%\teacher.exe"
 
 REM ---- locate MSVC via vswhere ----
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -56,7 +60,7 @@ REM Windows 7 SP1 target: 0x0601 = Win7 RTM/SP1, NTDDI 0x06010000.
 REM /SUBSYSTEM:WINDOWS,6.01 + /OSVERSION:6.1 set the PE minimum OS fields.
 set CFLAGS=/nologo /O1 /MT /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DWIN32_LEAN_AND_MEAN /D_WINSOCK_DEPRECATED_NO_WARNINGS /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /DNTDDI_VERSION=0x06010000
 set LFLAGS=/nologo /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS,6.01 /OSVERSION:6.1 /ENTRY:mainCRTStartup
-set LIBS=kernel32.lib user32.lib gdi32.lib advapi32.lib shell32.lib ws2_32.lib ntdll.lib ole32.lib comctl32.lib comdlg32.lib bcrypt.lib wtsapi32.lib userenv.lib
+set LIBS=kernel32.lib user32.lib gdi32.lib advapi32.lib shell32.lib ws2_32.lib ntdll.lib ole32.lib comctl32.lib comdlg32.lib bcrypt.lib wtsapi32.lib userenv.lib setupapi.lib cfgmgr32.lib iphlpapi.lib
 
 echo [build] toolset %MTOOLS%  SDK %SDKVER%  arch x64
 
@@ -67,34 +71,59 @@ if defined RC_EXE (
   if errorlevel 1 goto :fail
 )
 
-echo [build] compiling sources...
+echo [build] compiling sqlite...
+"%CL_EXE%" %CFLAGS% /W0 /DSQLITE_OMIT_LOAD_EXTENSION /DSQLITE_DQS=0 /DSQLITE_DEFAULT_MEMSTATUS=0 /DSQLITE_OMIT_DEPRECATED ^
+  /I"%SDKINC%\um" /I"%SDKINC%\shared" /I"%SDKINC%\ucrt" /I"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\include" ^
+  /c src\third_party\sqlite\sqlite3.c
+if errorlevel 1 goto :fail
+
+echo [build] compiling student sources...
 "%CL_EXE%" %CFLAGS% /I"%SDKINC%\um" /I"%SDKINC%\shared" /I"%SDKINC%\ucrt" /I"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\include" ^
-  /c src\util.c src\config.c src\config_extra.c src\ntp.c src\timeset.c src\service.c src\task.c src\auth.c src\startup.c src\ntpserver.c src\watermark.c src\cguard.c src\trayguard.c src\window.c src\main.c
+  /c src\util.c src\config.c src\config_extra.c src\ntp.c src\timeset.c src\service.c src\task.c src\auth.c src\startup.c src\ntpserver.c src\watermark.c src\cguard.c src\trayguard.c src\netguard.c src\lms_net.c src\lms_agent.c src\lms_guard.c src\lms_notify.c src\lms_studentcfg.c src\window.c src\main.c
+if errorlevel 1 goto :fail
+
+echo [build] compiling teacher sources...
+"%CL_EXE%" %CFLAGS% /I"%SDKINC%\um" /I"%SDKINC%\shared" /I"%SDKINC%\ucrt" /I"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\include" ^
+  /Isrc\third_party\sqlite /c src\lms_teacher.c src\lms_teachui.c src\lms_roster.c src\lms_inflate.c src\lms_zip.c src\lms_xlsx.c src\lms_db.c src\teacher_main.c
+if errorlevel 1 goto :fail
+
+set "SHARED=util.obj config.obj config_extra.obj ntpserver.obj lms_net.obj"
+set "STUDENT= ntp.obj timeset.obj service.obj task.obj auth.obj startup.obj watermark.obj cguard.obj trayguard.obj netguard.obj lms_agent.obj lms_guard.obj lms_notify.obj lms_studentcfg.obj window.obj main.obj"
+set "TEACHER= lms_teacher.obj lms_teachui.obj lms_roster.obj lms_inflate.obj lms_zip.obj lms_xlsx.obj lms_db.obj sqlite3.obj teacher_main.obj"
+
+if defined RC_EXE (
+  "%LINK_EXE%" %LFLAGS% /LIBPATH:"%SDKLIB%" /LIBPATH:"%SDKROOT%\Lib\%SDKVER%\ucrt\x64" ^
+    /LIBPATH:"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\lib\x64" ^
+    %SHARED%%STUDENT% resource.res /OUT:"%OUT%\timesync_new.exe" %LIBS%
+) else (
+  "%LINK_EXE%" %LFLAGS% /LIBPATH:"%SDKLIB%" /LIBPATH:"%SDKROOT%\Lib\%SDKVER%\ucrt\x64" ^
+    /LIBPATH:"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\lib\x64" ^
+    %SHARED%%STUDENT% /OUT:"%OUT%\timesync_new.exe" %LIBS%
+)
 if errorlevel 1 goto :fail
 
 if defined RC_EXE (
   "%LINK_EXE%" %LFLAGS% /LIBPATH:"%SDKLIB%" /LIBPATH:"%SDKROOT%\Lib\%SDKVER%\ucrt\x64" ^
     /LIBPATH:"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\lib\x64" ^
-    util.obj config.obj config_extra.obj ntp.obj timeset.obj service.obj task.obj auth.obj startup.obj ntpserver.obj watermark.obj cguard.obj trayguard.obj window.obj main.obj resource.res ^
-    /OUT:"%OUT%\timesync_new.exe" %LIBS%
+    %SHARED%%TEACHER% resource.res /OUT:"%OUT%\teacher_new.exe" %LIBS%
 ) else (
   "%LINK_EXE%" %LFLAGS% /LIBPATH:"%SDKLIB%" /LIBPATH:"%SDKROOT%\Lib\%SDKVER%\ucrt\x64" ^
     /LIBPATH:"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\lib\x64" ^
-    util.obj config.obj config_extra.obj ntp.obj timeset.obj service.obj task.obj auth.obj startup.obj ntpserver.obj watermark.obj cguard.obj trayguard.obj window.obj main.obj ^
-    /OUT:"%OUT%\timesync_new.exe" %LIBS%
+    %SHARED%%TEACHER% /OUT:"%OUT%\teacher_new.exe" %LIBS%
 )
 if errorlevel 1 goto :fail
 popd
 
-powershell -NoProfile -Command "Move-Item -Force '%OUT%\timesync_new.exe' '%EXE%' -ErrorAction Stop; Write-Host 'MOVE_OK'"
+powershell -NoProfile -Command "Move-Item -Force '%OUT%\timesync_new.exe' '%EXE%' -ErrorAction Stop; Move-Item -Force '%OUT%\teacher_new.exe' '%TEXE%' -ErrorAction Stop; Write-Host 'MOVE_OK'"
 if errorlevel 1 (
-  echo MOVE_FAILED - new binary kept at %OUT%\timesync_new.exe ^(old one may be running^)
+  echo MOVE_FAILED - new binaries kept at %OUT%\timesync_new.exe / teacher_new.exe ^(old ones may be running^)
   exit /b 0
 )
 
 del /q "%ROOT%\*.obj" "%ROOT%\resource.res" 2>nul
 echo.
 echo [OK] built %EXE%
+echo [OK] built %TEXE%
 exit /b 0
 
 :fail

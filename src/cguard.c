@@ -7,7 +7,9 @@
 #include <string.h>
 #include <wchar.h>
 
-#define CGUARD_LASTGOOD_NAME "config.lastgood.ini"
+/* 备份不叫 .ini：配置目录里只留 student.ini / teacher.ini，避免用户
+   看到第三个 INI 以为程序在别处又放配置。内容仍是完整的配置文本。 */
+#define CGUARD_LASTGOOD_NAME "config.lastgood.bak"
 #define CGUARD_CHECK_MS      30000    /* 检查间隔 */
 #define CGUARD_GRACE_MS      180000   /* 合法外部修改的宽限期：3 分钟 */
 

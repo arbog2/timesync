@@ -42,6 +42,33 @@ static void write_config_body(FILE* f, const config_t* c, const char* genLine) {
     fprintf(f, "opacity = %d\n", c->watermark_opacity);
     fprintf(f, "background = %d\n", c->watermark_background);
     fprintf(f, "layer = \"%s\"\n", c->watermark_on_top ? "top" : "desktop");
+    fprintf(f, "\n[netlock]\n");
+    fprintf(f, "enabled = %s\n", c->netlock_enabled ? "true" : "false");
+    fprintf(f, "block_ui = %s\n", c->netlock_block_ui ? "true" : "false");
+    fprintf(f, "hide_settings = %s\n", c->netlock_hide_settings ? "true" : "false");
+    fprintf(f, "reenable_adapter = %s\n", c->netlock_reenable ? "true" : "false");
+    fprintf(f, "restore_config = %s\n", c->netlock_restore_cfg ? "true" : "false");
+
+    /* 机房管理：这三段必须写进这里，否则 GUI 每次「应用并保存」都会
+       用一份不含它们的文件覆盖回去——角色、教师机地址、守护名单全丢。 */
+    fprintf(f, "\n[role]\n");
+    fprintf(f, "mode = %s\n", c->role == ROLE_TEACHER ? "teacher" : "student");
+    fprintf(f, "\n[link]\n");
+    fprintf(f, "teacher = \"%s\"\n", c->link.host);
+    fprintf(f, "port = %d\n", c->link.port);
+    fprintf(f, "token = \"%s\"\n", c->link.token);
+    fprintf(f, "heartbeat = %d\n", c->link.hb_sec);
+    fprintf(f, "\n[guard]\n");
+    fprintf(f, "enabled = %s\n", c->guard.enabled ? "true" : "false");
+    fprintf(f, "interval_ms = %d\n", c->guard.interval_ms);
+    for (int i = 0; i < c->guard.keep_n && i < 16; i++) {
+        if (c->guard.keep[i][0])
+            fprintf(f, "keep%d = \"%s\"\n", i + 1, c->guard.keep[i]);
+    }
+    for (int i = 0; i < c->guard.block_n && i < 32; i++) {
+        if (c->guard.block[i][0])
+            fprintf(f, "block%d = \"%s\"\n", i + 1, c->guard.block[i]);
+    }
 }
 
 bool config_save(const config_t* c, const char* path) {

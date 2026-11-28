@@ -34,22 +34,26 @@ void config_init_defaults(config_t* c) {
     /* 贴桌面而不是置顶：置顶会盖在打开的软件上挡视线，
        而水印的用途只是"让人知道自己在哪台机器上"。 */
     c->watermark_on_top     = false;
-}
 
-void config_default_path(char* out, size_t cap) {
-    if (!out || cap == 0) return;
-    out[0] = '\0';
-    /* GetEnvironmentVariableA 在缓冲区不够时返回需要的字节数且不保证
-       写入 NUL，紧接着 strlen(out) 会越界读。显式判返回值。 */
-    DWORD n = GetEnvironmentVariableA("ProgramData", out, (DWORD)cap);
-    if (n == 0 || n >= cap) {
-        strncpy(out, "C:\\ProgramData", cap - 1);
-        out[cap - 1] = '\0';
-    }
-    size_t len = strlen(out);
-    if (len + 2 < cap)
-        _snprintf(out + len, cap - len, "\\LANTimeSync\\config.ini");
-    out[cap - 1] = '\0';
+    /* 网络防护默认全关。它写的是 HKLM 系统策略，
+       默认打开等于"装个时钟同步顺手改了机器的网络行为"，不合适。 */
+    c->netlock_enabled       = false;
+    c->netlock_block_ui      = true;   /* 一旦启用，默认就锁面板 */
+    c->netlock_hide_settings = false;  /* 默认不动 Win10 设置页，少改一处系统 */
+    c->netlock_reenable      = true;
+    c->netlock_restore_cfg   = false;  /* 还原 IP 会抢 DHCP 续租，默认关 */
+
+    /* 机房管理：默认学生端。教师机地址留空，未配置时学生端只记日志、
+       不会反复拨号刷屏；教师在界面里填上后重启即可。 */
+    c->role = ROLE_STUDENT;
+    c->link.host[0] = '\0';
+    c->link.port = 8900;
+    c->link.token[0] = '\0';
+    c->link.hb_sec = 10;
+    c->guard.enabled = false;
+    c->guard.interval_ms = 1500;
+    c->guard.keep_n = 0;
+    c->guard.block_n = 0;
 }
 
 /* remove whitespace from both ends of s in place */
@@ -121,6 +125,10 @@ static void set_int(int* dst, const char* val, const char* key) {
     } else if (_stricmp(key, "watermark_opacity") == 0 ||
                _stricmp(key, "watermark_background") == 0) {
         if (v >= 0 && v <= 255) *dst = (int)v;
+    } else if (_stricmp(key, "heartbeat") == 0) {
+        if (v >= 1 && v <= 3600) *dst = (int)v;
+    } else if (_stricmp(key, "interval_ms") == 0) {
+        if (v >= 500 && v <= 60000) *dst = (int)v;
     } else {
         /* generic untyped */
         *dst = (int)v;
@@ -134,47 +142,109 @@ static void set_bool(bool* dst, const char* val) {
         *dst = false;
 }
 
-void config_write_sample(const char* path) {
+bool config_write_default(const char* path, app_role_t role) {
+    if (!path || !path[0]) return false;
     FILE* f = fopen(path, "w");
-    if (!f) return;
+    if (!f) return false;
+
+    const char* mode    = (role == ROLE_TEACHER) ? "teacher" : "student";
+    const char* teacher = (role == ROLE_TEACHER) ? "" : "192.168.1.100";
+    const char* server  = (role == ROLE_TEACHER) ? "127.0.0.1" : "192.168.1.100";
+    const char* logname = (role == ROLE_TEACHER) ? "teacher.log" : "student.log";
+
     fprintf(f,
-        "; LAN Time Sync configuration\n"
-        "; copy to %%ProgramData%%\\LANTimeSync\\config.ini\n"
+        "; LAN Time Sync - %s\n"
+        "; 首次运行自动生成；改完保存即可，界面「应用并保存」也会写回这里。\n"
+        "\n"
+        "[role]\n"
+        "mode = %s\n"
+        "\n"
+        "[link]\n"
+        "teacher = \"%s\"      ; 学生端要连的教师机；教师端忽略\n"
+        "port = 8900\n"
+        "token = \"\"           ; 两端一致；留空 = 不校验\n"
+        "heartbeat = 10\n"
         "\n"
         "[server]\n"
-        "address = \"192.168.1.100\"   ; NTP/SNTP server in the LAN\n"
+        "address = \"%s\"\n"
         "port = 123\n"
         "\n"
         "[sync]\n"
-        "interval_minutes = 60         ; normal re-check period\n"
-        "retry_seconds = 10            ; retry delay after a failed sync\n"
-        "timeout_ms = 3000             ; per-request timeout\n"
-        "max_offset_ms = 5000          ; drift above this forces a correction\n"
-        "min_offset_ms = 200           ; drift below this is ignored\n"
-        "force_enabled = true          ; master switch\n"
-        "force_flag = true             ; aggressive: also step medium drift\n"
+        "interval_minutes = 60\n"
+        "retry_seconds = 10\n"
+        "timeout_ms = 3000\n"
+        "max_offset_ms = 5000\n"
+        "min_offset_ms = 200\n"
+        "force_enabled = true\n"
+        "force_flag = true\n"
         "sync_on_start = true\n"
-        "allow_large_offset = true     ; true=allow year-scale jumps, false=24h limit\n"
+        "allow_large_offset = true\n"
         "\n"
         "[service]\n"
-        "; true = register & run as a Windows service (SYSTEM)\n"
-        "; false = run as a normal tray process (task scheduler / manual)\n"
         "enabled = false\n"
         "\n"
         "[log]\n"
         "file_enabled = true\n"
-        "file_path = \"C:\\\\ProgramData\\\\LANTimeSync\\\\time_sync.log\"\n"
-        "level = \"info\"               ; debug | info | warn | error\n"
+        "file_path = \"C:\\ProgramData\\LANTimeSync\\%s\"\n"
+        "level = \"info\"\n"
         "\n"
         "[watermark]\n"
-        "; 桌面右上角的黄色水印，内容默认取本机机器名\n"
         "enabled = true\n"
-        "text =                        ; 留空=机器名；也可写 \"机房A-%%COMPUTERNAME%%\"\n"
-        "size = 0                      ; 字高像素，0=按分辨率自动\n"
-        "opacity = 210                 ; 文字不透明度 0-255\n"
-        "background = 0                ; 文字下深色底衬的不透明度，0=纯文字\n"
-        "layer = desktop               ; desktop=贴桌面(在图标上、所有窗口下)；top=永远置顶\n");
-    fclose(f);
+        "text = \"\"\n"
+        "size = 0\n"
+        "opacity = 210\n"
+        "background = 0\n"
+        "layer = \"desktop\"\n"
+        "\n"
+        "[netlock]\n"
+        "enabled = false\n"
+        "block_ui = true\n"
+        "hide_settings = false\n"
+        "reenable_adapter = true\n"
+        "restore_config = false\n"
+        "\n"
+        "[guard]\n"
+        "enabled = false\n"
+        "interval_ms = 1500\n",
+        mode, mode, teacher, server, logname);
+
+    bool ok = (fclose(f) == 0);
+    return ok;
+}
+
+void config_write_sample(const char* path) {
+    config_write_default(path, ROLE_STUDENT);
+}
+
+bool config_resolve_local(const char* fileName, app_role_t role,
+                          char* out, size_t cap, bool* created) {
+    if (created) *created = false;
+    if (!out || cap == 0 || !fileName || !fileName[0]) return false;
+    out[0] = '\0';
+
+    char exe[MAX_PATH] = "";
+    DWORD n = GetModuleFileNameA(NULL, exe, sizeof(exe));
+    if (n == 0 || n >= sizeof(exe)) return false;
+
+    char* slash = strrchr(exe, '\\');
+    if (slash) *slash = '\0';
+    else strcpy(exe, ".");
+
+    _snprintf(out, cap, "%s\\%s", exe, fileName);
+    out[cap - 1] = '\0';
+
+    if (GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES)
+        return true;
+
+    /* 只在 exe 同目录创建；写不进去（只读目录）就返回 false，
+       调用方用默认值跑，并把路径记进日志。 */
+    if (!config_write_default(out, role)) {
+        LOG_WARN("cannot create config next to exe: %s", out);
+        return false;
+    }
+    if (created) *created = true;
+    LOG_INFO("created default config: %s", out);
+    return true;
 }
 
 bool config_load(config_t* c, const char* path) {
@@ -278,6 +348,54 @@ bool config_load(config_t* c, const char* path) {
                    认不出的值保持默认，不猜。 */
                 if (_stricmp(val, "desktop") == 0)      c->watermark_on_top = false;
                 else if (_stricmp(val, "top") == 0)     c->watermark_on_top = true;
+            }
+        } else if (strcmp(section, "netlock") == 0) {
+            if (strcmp(key, "enabled") == 0)
+                set_bool(&c->netlock_enabled, val);
+            else if (strcmp(key, "block_ui") == 0)
+                set_bool(&c->netlock_block_ui, val);
+            else if (strcmp(key, "hide_settings") == 0)
+                set_bool(&c->netlock_hide_settings, val);
+            else if (strcmp(key, "reenable_adapter") == 0)
+                set_bool(&c->netlock_reenable, val);
+            else if (strcmp(key, "restore_config") == 0)
+                set_bool(&c->netlock_restore_cfg, val);
+        } else if (strcmp(section, "role") == 0) {
+            if (strcmp(key, "mode") == 0) {
+                if (_stricmp(val, "teacher") == 0)      c->role = ROLE_TEACHER;
+                else if (_stricmp(val, "student") == 0) c->role = ROLE_STUDENT;
+            }
+        } else if (strcmp(section, "link") == 0) {
+            if (strcmp(key, "teacher") == 0 || strcmp(key, "address") == 0) {
+                strncpy(c->link.host, val, sizeof(c->link.host) - 1);
+                c->link.host[sizeof(c->link.host) - 1] = '\0';
+            } else if (strcmp(key, "port") == 0) {
+                set_int(&c->link.port, val, key);
+            } else if (strcmp(key, "token") == 0) {
+                strncpy(c->link.token, val, sizeof(c->link.token) - 1);
+                c->link.token[sizeof(c->link.token) - 1] = '\0';
+            } else if (strcmp(key, "heartbeat") == 0) {
+                set_int(&c->link.hb_sec, val, key);
+            }
+        } else if (strcmp(section, "guard") == 0) {
+            if (strcmp(key, "enabled") == 0) {
+                set_bool(&c->guard.enabled, val);
+            } else if (strcmp(key, "interval_ms") == 0) {
+                set_int(&c->guard.interval_ms, val, key);
+            } else if (strncmp(key, "keep", 4) == 0 && isdigit((unsigned char)key[4])) {
+                int idx = atoi(key + 4) - 1;
+                if (idx >= 0 && idx < (int)(sizeof(c->guard.keep) / sizeof(c->guard.keep[0]))) {
+                    strncpy(c->guard.keep[idx], val, sizeof(c->guard.keep[0]) - 1);
+                    c->guard.keep[idx][sizeof(c->guard.keep[0]) - 1] = '\0';
+                    if (idx + 1 > c->guard.keep_n) c->guard.keep_n = idx + 1;
+                }
+            } else if (strncmp(key, "block", 5) == 0 && isdigit((unsigned char)key[5])) {
+                int idx = atoi(key + 5) - 1;
+                if (idx >= 0 && idx < (int)(sizeof(c->guard.block) / sizeof(c->guard.block[0]))) {
+                    strncpy(c->guard.block[idx], val, sizeof(c->guard.block[0]) - 1);
+                    c->guard.block[idx][sizeof(c->guard.block[0]) - 1] = '\0';
+                    if (idx + 1 > c->guard.block_n) c->guard.block_n = idx + 1;
+                }
             }
         }
         /* unknown sections/keys ignored */
