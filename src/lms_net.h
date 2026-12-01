@@ -50,6 +50,13 @@ int  lms_msg_get_int(const char* payload, const char* key, int def);
 void lms_escape(const char* in, char* out, int cap);
 void lms_unescape(const char* in, char* out, int cap);
 
+/* base64：更新包必须走文本帧（协议是 key=value 行），二进制只能编码。
+   编码返回 malloc 的字符串，调用方 free；失败返回 NULL。
+   解码返回字节数，-1 表示输入非法或输出缓冲不足（不做宽容解码，
+   坏包不能被"修"成看似合法的数据）。 */
+char* lms_b64_encode(const unsigned char* in, int n);
+int   lms_b64_decode(const char* in, unsigned char* out, int cap);
+
 /* ---- socket ---- */
 bool   lms_set_nonblock(SOCKET s);
 SOCKET lms_connect(const char* host, int port, int timeout_ms);

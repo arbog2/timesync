@@ -44,6 +44,7 @@ static HPEN   s_penAccent;
 static HWND s_layer;
 static HWND s_card;
 static unsigned s_msgId;
+static unsigned s_msgSession;   /* 教师端会话号，与 id 一起唯一定位一条消息 */
 static bool s_msgNeedAck;
 
 static HWND s_ckLayer;
@@ -160,7 +161,7 @@ static LRESULT CALLBACK LayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 static void close_msg_card(void);
 
 static void confirm_current(void) {
-    if (s_hasCurrent && s_msgId) lms_agent_ack(s_msgId);
+    if (s_hasCurrent && s_msgId) lms_agent_ack(s_msgId, s_msgSession);
     close_msg_card();
 }
 
@@ -198,6 +199,7 @@ static void close_msg_card(void) {
     if (s_layer) { DestroyWindow(s_layer); s_layer = NULL; }
     s_hasCurrent = false;
     s_msgId = 0;
+    s_msgSession = 0;
     s_msgNeedAck = false;
     show_next_msg();
 }
@@ -225,6 +227,7 @@ static void show_message(lms_ui_msg_t* m) {
     s_current = *m;
     s_hasCurrent = true;
     s_msgId = m->id;
+    s_msgSession = m->session;
     s_msgNeedAck = m->need_ack != 0;
 
     /* 只有"需要确认"的消息才铺全屏遮罩；普通通知不该挡住学生操作 */
@@ -481,9 +484,36 @@ void lms_ui_handle(lms_ui_msg_t* m) {
 
     case LMS_UI_MSG_CLEAR: {
         unsigned id = (unsigned)lms_msg_get_int(m->data, "id", 0);
-        if (s_hasCurrent && id && id == s_msgId) {
+        /* 教师端会话号：老教师端不带，按 0 处理；带了就要求完全一致，
+           否则教师端重启后同 id 的旧卡片会被新撤回误关。 */
+        unsigned cs = (unsigned)lms_msg_get_int(m->data, "s", 0);
+        bool hit = false;
+
+        if (s_hasCurrent && id && id == s_msgId && (!cs || cs == s_msgSession)) {
+            /* 先回执再关：close_msg_card 会清掉 id/session */
+            lms_agent_ack_state(id, s_msgSession, "revoked");
             close_msg_card();
+            hit = true;
         }
+        /* 还排在队列里没显示的同一条也要撤掉：否则签完到会再弹一张
+           早就被收回的旧卡片。 */
+        if (id) {
+            int w = 0;
+            for (int r = 0; r < s_qn; r++) {
+                bool same = s_queue[r].kind == LMS_UI_MSG && s_queue[r].id == id &&
+                            (!cs || s_queue[r].session == cs);
+                if (same) {
+                    lms_agent_ack_state(id, s_queue[r].session, "revoked");
+                    hit = true;
+                } else {
+                    s_queue[w++] = s_queue[r];
+                }
+            }
+            s_qn = w;
+        }
+        /* 屏上没有这条（早就自动关了 / 从来没收到）：也回一次执，
+           教师端才知道"这台机器上确实不显示了"，不用等超时。 */
+        if (id && !hit) lms_agent_ack_state(id, cs, "revoked");
         break;
     }
 

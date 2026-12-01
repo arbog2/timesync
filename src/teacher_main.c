@@ -10,6 +10,7 @@
 #include "config.h"
 #include "util.h"
 #include "lms_teacher.h"
+#include "lms_db.h"
 #include "lms_teachui.h"
 
 static config_t g_cfg;
@@ -96,6 +97,7 @@ int main(void) {
 
     LOG_INFO("teacher.exe exiting");
     lms_teacher_stop();
+    lms_db_close();     /* 显式关库：让 SQLite 收尾并释放文件锁，不靠进程退出兜底 */
     CloseHandle(mtx);
     WSACleanup();
     return 0;

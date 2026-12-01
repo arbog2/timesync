@@ -10,6 +10,17 @@
 
 #define ROSTER_FILE_MAX  (512 * 1024)
 
+/* 文件路径在本模块里是 ANSI（调用方用 w2a_ansi 转出来给 fopen 用），
+   但 err 一路按 UTF-8 显示。拼消息前必须转一道，否则中文路径变乱码。 */
+static void ansi_to_utf8(const char* in, char* out, int cap) {
+    out[0] = '\0';
+    if (!in || !in[0] || cap <= 0) return;
+    WCHAR w[MAX_PATH * 2];
+    if (MultiByteToWideChar(CP_ACP, 0, in, -1, w, MAX_PATH * 2) <= 0) return;
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, out, cap, NULL, NULL);
+    out[cap - 1] = '\0';
+}
+
 static bool utf8_valid(const unsigned char* p, int n) {
     int i = 0;
     while (i < n) {
@@ -53,7 +64,14 @@ static bool read_text_utf8(const char* path, char* out, int cap) {
 
     bool ok = false;
     if (utf8_valid(p, len)) {
-        if (len >= cap) len = cap - 1;
+        if (len >= cap) {
+            len = cap - 1;
+            /* 按字节硬切会切断多字节序列，留下的半个字符后面 u2w 解不出来，
+               名单尾巴显示成空白或方块。回退到字符边界：p[len] 是被丢弃的
+               第一个字节，只要是 continuation（10xxxxxx）就说明切在字符中间，
+               把这个字符整体丢掉。 */
+            while (len > 0 && ((unsigned char)p[len] & 0xC0) == 0x80) len--;
+        }
         memcpy(out, p, (size_t)len);
         out[len] = '\0';
         ok = true;
@@ -170,11 +188,11 @@ void lms_roster_build_row(lms_roster_build_t* b, char fields[][128], int fn) {
     } else {
         lms_roster_row_t* r = &b->rows[b->n];
         memset(r, 0, sizeof(*r));
-        if (b->cCls < fn)  strncpy(r->cls,  fields[b->cCls],  sizeof(r->cls) - 1);
-        if (b->cSid < fn)  strncpy(r->sid,  fields[b->cSid],  sizeof(r->sid) - 1);
-        if (b->cName < fn) strncpy(r->name, fields[b->cName], sizeof(r->name) - 1);
-        if (b->cIp < fn)   strncpy(r->ip,   fields[b->cIp],   sizeof(r->ip) - 1);
-        if (b->cSeat < fn) strncpy(r->seat, fields[b->cSeat], sizeof(r->seat) - 1);
+        if (b->cCls < fn)  util_utf8_copy(r->cls,  sizeof(r->cls),  fields[b->cCls]);
+        if (b->cSid < fn)  util_utf8_copy(r->sid,  sizeof(r->sid),  fields[b->cSid]);
+        if (b->cName < fn) util_utf8_copy(r->name, sizeof(r->name), fields[b->cName]);
+        if (b->cIp < fn)   util_utf8_copy(r->ip,   sizeof(r->ip),   fields[b->cIp]);
+        if (b->cSeat < fn) util_utf8_copy(r->seat, sizeof(r->seat), fields[b->cSeat]);
 
         if (r->name[0] || r->sid[0] || r->ip[0]) {
             if (!r->cls[0]) {
@@ -268,7 +286,12 @@ int lms_roster_load_any(const char* path, lms_roster_row_t* rows, int cap,
     unsigned char sig[4] = { 0, 0, 0, 0 };
     FILE* f = fopen(path, "rb");
     if (!f) {
-        if (err) _snprintf(err, errcap, "打不开文件：%s", path);
+        /* path 是 ANSI，err 按 UTF-8 显示：先转再拼，否则路径段乱码 */
+        if (err) {
+            char u8[MAX_PATH * 2] = "";
+            ansi_to_utf8(path, u8, sizeof(u8));
+            _snprintf(err, errcap, "打不开文件：%s", u8);
+        }
         return -1;
     }
     size_t rd = fread(sig, 1, 4, f);
@@ -485,6 +508,18 @@ const lms_roster_row_t* lms_roster_match(const lms_roster_row_t* rows, int n,
     return NULL;
 }
 
+/* CSV 一个字段：含逗号/引号/换行时整体加引号，引号本身写成两个 */
+static void csv_field(FILE* f, const char* v) {
+    const char* s = v ? v : "";
+    bool quote = strchr(s, ',') || strchr(s, '"') || strchr(s, '\n') || strchr(s, '\r');
+    if (quote) fputc('"', f);
+    for (; *s; s++) {
+        if (quote && *s == '"') fputc('"', f);
+        fputc(*s, f);
+    }
+    if (quote) fputc('"', f);
+}
+
 bool lms_roster_export(const char* path, const lms_export_row_t* rows, int n,
                        const char* cls, char* err, int errcap) {
     if (err && errcap) err[0] = '\0';
@@ -502,10 +537,21 @@ bool lms_roster_export(const char* path, const lms_export_row_t* rows, int n,
         if (rows[i].state == LMS_CK_DONE) st = "已签到";
         else if (rows[i].state == LMS_CK_ABSENT) st = "缺勤";
         else if (rows[i].state == LMS_CK_NOROSTER) st = "不在名单";
-        fprintf(f, "%s,%s,%s,%s,%s,%s,%s\n", rows[i].cls, rows[i].sid,
-                rows[i].name, rows[i].ip, rows[i].seat, st, rows[i].checked_at);
+        /* 字段里有逗号/引号/换行时必须加引号，否则 Excel 打开就串列；
+           导入端（split_line）本来就支持带引号的字段，两边这才对得上。 */
+        csv_field(f, rows[i].cls);  fputc(',', f);
+        csv_field(f, rows[i].sid);  fputc(',', f);
+        csv_field(f, rows[i].name); fputc(',', f);
+        csv_field(f, rows[i].ip);   fputc(',', f);
+        csv_field(f, rows[i].seat); fputc(',', f);
+        fprintf(f, "%s,%s\n", st, rows[i].checked_at);
     }
-    fclose(f);
+    bool ok = !ferror(f);
+    if (fclose(f) != 0) ok = false;
+    if (!ok) {
+        if (err) _snprintf(err, errcap, "写入失败（磁盘满或没有权限）");
+        return false;
+    }
     (void)cls;
     return true;
 }

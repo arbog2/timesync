@@ -119,6 +119,7 @@
 #define IDC_LMS_MSG_BODY_LBL      1114
 #define IDC_LMS_BTN_PASTE         1115
 #define IDC_LMS_BTN_CLASS_SWITCH  1116
+#define IDC_LMS_BTN_RECALL        1117
 
 /* 教师端三页签 */
 #define IDC_LMS_TAB               1200
@@ -143,5 +144,32 @@
 #define IDC_STU_E_SEAT            1224
 #define IDC_STU_E_SAVE            1225
 #define IDC_STU_E_CANCEL          1226
+
+/* 批量更新页（独立页签，展示所有在线机器与下发进度） */
+#define IDC_LMS_PAGE_UPD          1230
+#define IDC_LMS_UPD_LIST          1231
+#define IDC_LMS_UPD_PKG_LBL       1232
+#define IDC_LMS_UPD_PKG_INFO      1233
+#define IDC_LMS_BTN_UPD_PICK      1234
+#define IDC_LMS_BTN_UPD_START     1235
+#define IDC_LMS_BTN_UPD_APPLY     1236
+#define IDC_LMS_UPD_STAT          1237
+#define IDC_LMS_UPD_HINT          1238
+
+/* 签到明细 */
+#define IDC_LMS_BTN_ATT_MISS      1240
+#define IDC_ATT_D_TITLE           1241
+#define IDC_ATT_D_MISS_LBL        1242
+#define IDC_ATT_D_MISS_LIST       1243
+#define IDC_ATT_D_DONE_LBL        1244
+#define IDC_ATT_D_DONE_LIST       1245
+#define IDC_ATT_D_COPY            1246
+#define IDC_ATT_D_EXPORT          1247
+#define IDC_ATT_D_CLOSE           1248
+
+/* 导入方式选择 */
+#define IDC_IMP_APPEND            1230
+#define IDC_IMP_REPLACE           1231
+#define IDC_IMP_CANCEL            1232
 
 #endif /* RESOURCE_H */

@@ -153,10 +153,10 @@ static bool restore_from_lastgood(const char* why) {
    直接塞给解析器。写不进临时目录时按"不可用"处理——
    宁可恢复，也不要接受来路不明的内容。 */
 static bool load_from_bytes(config_t* out, const BYTE* data, size_t len) {
-    char dir[MAX_PATH] = "";
-    if (!GetTempPathA(sizeof(dir), dir)) return false;
+    /* 临时文件放在配置旁边、且不叫 .ini：
+       一是不往用户的 %TEMP% 里散落配置副本，二是配置目录里的 INI 只有正主一份。 */
     char file[MAX_PATH] = "";
-    _snprintf(file, sizeof(file), "%slants_cfg_%lu.ini", dir, GetCurrentProcessId());
+    _snprintf(file, sizeof(file), "%s.cguard-%lu.tmp", s_cfgPath, GetCurrentProcessId());
     file[sizeof(file) - 1] = '\0';
     if (!write_file_atomic(file, data, len)) return false;
     bool ok = config_load(out, file);

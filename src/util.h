@@ -71,6 +71,29 @@ void util_get_windows_dir(WCHAR* out, size_t cap);
    因此必须走 Sysnative（仅 32 位可见）。 */
 void util_build_sys_bin_path(const WCHAR* leaf, WCHAR* out, size_t cap);
 
+/* 按字符边界复制 UTF-8。strncpy/strcpy 按字节截断会把一个汉字切成半截，
+   后面再转宽字符就是乱码方块。 */
+void util_utf8_copy(char* dst, int cap, const char* src);
+
+/* 自身 exe 的 FileVersion，四段点分（如 "1.0.0.0"）。读不到返回 false，out 置空。
+   版本号来自 version.h → resource.rc 的 VERSIONINFO，不要另外硬编码。 */
+bool util_self_build(char* out, int cap);
+
+/* 任意 exe 的 FileVersion（UTF-8 路径）。更新包解析用。 */
+bool util_file_build(const char* path, char* out, int cap);
+
+/* 编译期进程架构："x64" / "x86" / "arm64"。
+   注意这是进程架构，不是 OS 架构——32 位程序跑在 64 位系统上仍然是 "x86"。
+   更新包必须按这个字段匹配，否则会把 x64 包推给 32 位机房。 */
+const char* util_arch(void);
+
+/* 文件 SHA-256，输出 64 位小写十六进制。cap 至少 65。 */
+bool util_sha256_file(const char* path, char* hex, int cap);
+
+/* 四段版本比较：a>b 返回 1，相等 0，a<b 返回 -1。
+   必须按整数逐段比，字符串比较会让 "1.10" 小于 "1.9"。 */
+int util_vercmp(const char* a, const char* b);
+
 /* windows FILETIME helpers */
 uint64_t util_filetime_to_unix_ms(const FILETIME* ft);
 void     util_unix_ms_to_filetime(uint64_t ms, FILETIME* ft);

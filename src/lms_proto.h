@@ -21,6 +21,8 @@
 /* 进程内：学生端 agent → 主窗口（UI 线程） */
 #define WM_LMS_NOTIFY        (WM_APP + 110)
 #define WM_LMS_CFG_APPLIED   (WM_APP + 111)
+/* 学生端要重启以应用更新：由 UI 线程走正常退出流程，网络线程不能直接销毁窗口 */
+#define WM_LMS_UPDATE_APPLY  (WM_APP + 112)
 
 /* 学生端 → 教师端 */
 #define LMS_T_HELLO          "HELLO"
@@ -44,16 +46,58 @@
 #define LMS_T_CHECKIN_STOP   "CHECKIN_STOP"
 #define LMS_T_KICK           "KICK"
 
+/* ---- 批量更新 ----
+   传输走同一条控制连接，不新开端口：链路上已经有 token 鉴权和在线状态，
+   复用比再写一套 HTTP 服务省事。整包不能一次推——peer 的发送队列超过
+   256KB 会被清空，所以按 LMS_MAX_CHUNK 拉模式分块（见 lms_teacher.c）。 */
+#define LMS_T_UPD_BEGIN      "UPD_BEGIN"   /* 包元信息：版本/架构/大小/哈希/块数 */
+#define LMS_T_UPD_CHUNK      "UPD_CHUNK"   /* 一块 base64 数据 */
+#define LMS_T_UPD_END        "UPD_END"
+#define LMS_T_UPD_ABORT      "UPD_ABORT"   /* 教师端换包或取消 */
+#define LMS_T_UPD_APPLY      "UPD_APPLY"   /* 老师点「生效」后才发，学生端不自动装 */
+#define LMS_T_UPD_ACK        "UPD_ACK"     /* 学生端：这一块写完，请求下一块 */
+#define LMS_T_UPD_RESULT     "UPD_RESULT"  /* 学生端：rejected/ready/applied/failed */
+
+/* 分块大小：16KB 原始数据 → base64 约 21.8KB，加上字段头仍远低于 64KB 帧限。
+   再大就要拆帧，再小则每块的 RTT 占比过高。 */
+#define LMS_MAX_CHUNK        (16 * 1024)
+
+/* 单台机器的更新状态（教师端 peer.upd_state） */
+#define LMS_UPD_IDLE         0   /* 没有更新任务 */
+#define LMS_UPD_QUEUED       1   /* 已排上，等学生就绪 */
+#define LMS_UPD_SENDING      2   /* 正在传 */
+#define LMS_UPD_READY        3   /* 已下载校验通过，等老师点「生效」 */
+#define LMS_UPD_APPLYING     4   /* 生效指令已下发，等它重启回来 */
+#define LMS_UPD_DONE         5   /* 新版本已生效（重连后版本号对上） */
+#define LMS_UPD_FAILED       6   /* 传输或校验失败 */
+#define LMS_UPD_SKIPPED      7   /* 架构不符 / 已是最新 / 版本更高 / 客户端过旧 */
+
 /* 签到状态（教师端 peer.checkin 与学生端导出共用） */
 #define LMS_CK_NONE          0   /* 未签到 */
 #define LMS_CK_DONE          1   /* 已签到 */
 #define LMS_CK_ABSENT        2   /* 缺勤 */
 #define LMS_CK_NOROSTER      3   /* 不在名单 */
 
-/* 消息送达状态 */
-#define LMS_MS_NONE          0
-#define LMS_MS_SENT          1
-#define LMS_MS_CONFIRMED     2
+/* 消息送达状态（教师端 per-peer 记录用） */
+#define LMS_MS_NONE           0
+#define LMS_MS_SENT           1   /* 已下发，等学生点确认 */
+#define LMS_MS_CONFIRMED      2   /* 学生已点确认，卡片已关 */
+#define LMS_MS_REVOKED        3   /* 撤回已送达（学生端卡片已关/本条从未显示） */
+#define LMS_MS_REVOKE_PENDING 4   /* 撤回帧已发，等学生回执 */
+#define LMS_MS_REVOKE_TIMEOUT 5   /* 撤回发了但学生没回执，可能仍在显示 */
+
+/* 教师端一条发送记录的状态 */
+#define LMS_REC_LIVE     0   /* 已下发，可撤回 */
+#define LMS_REC_REVOKING 1   /* 撤回中，部分目标还没回执 */
+#define LMS_REC_REVOKED  2   /* 撤回完成（含离线目标） */
+#define LMS_REC_CLOSED   3   /* 全部目标已确认，撤回无意义 */
+#define LMS_REC_EXPIRED  4   /* 超出可撤回窗口 */
+
+/* 能力协商：HELLO 里 cap=<逗号分隔>，缺省视为老客户端。
+   只有两端都声明 msgrecall 时撤回才保证生效，否则教师端只标"未确认"。
+   update 同理：没声明的学生端不参与批量更新（第一版必须手工装一次）。 */
+#define LMS_CAP_RECALL       "msgrecall"
+#define LMS_CAP_UPDATE       "update"
 
 typedef enum {
     LMS_UI_MSG = 1,
@@ -69,6 +113,10 @@ typedef enum {
 typedef struct {
     int  kind;
     unsigned int id;
+    /* 教师端启动会话号。id 只在一次教师端进程内唯一，重启会从 1 重来；
+       光靠 id 去重/撤回顾会把上一轮的旧卡片当成这一轮的同一条。
+       老教师端不带此字段，按 0 处理（退化为只按 id 匹配）。 */
+    unsigned int session;
     int  ok;
     int  need_ack;
     int  deadline_sec;

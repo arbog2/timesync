@@ -38,7 +38,9 @@ static struct {
     DWORD       nextRetry;
     DWORD       retryMs;
 
-    unsigned    recent[LMS_ACK_KEEP];
+    /* 最近处理过的消息键（session + id）。两者一起才唯一，见 lms_proto.h。
+       老教师端不带 session，值为 0。 */
+    struct { unsigned session; unsigned id; } recent[LMS_ACK_KEEP];
     int         recentN;
 
     char        myHost[64];
@@ -47,6 +49,7 @@ static struct {
     char        myIps[256];
 
     volatile LONG reconnectSeq;
+    volatile LONG dropConn;        /* UI 请求断开：连接线程看到后自己关 socket */
 
     bool        inCheckin;
     char        ckSid[32];
@@ -163,32 +166,40 @@ static void disconnect(const char* why) {
     schedule_retry(why);
 }
 
-static void remember_ack(unsigned int id) {
+static void remember_ack(unsigned int id, unsigned int session) {
     if (!id) return;
     for (int i = 0; i < a.recentN; i++)
-        if (a.recent[i] == id) return;
-    if (a.recentN < LMS_ACK_KEEP) a.recent[a.recentN++] = id;
+        if (a.recent[i].id == id && a.recent[i].session == session) return;
+    int slot;
+    if (a.recentN < LMS_ACK_KEEP) slot = a.recentN++;
     else {
         for (int i = 1; i < LMS_ACK_KEEP; i++) a.recent[i - 1] = a.recent[i];
-        a.recent[LMS_ACK_KEEP - 1] = id;
+        slot = LMS_ACK_KEEP - 1;
     }
+    a.recent[slot].id = id;
+    a.recent[slot].session = session;
 }
 
-static bool seen_ack(unsigned int id) {
+static bool seen_ack(unsigned int id, unsigned int session) {
     for (int i = 0; i < a.recentN; i++)
-        if (a.recent[i] == id) return true;
+        if (a.recent[i].id == id && a.recent[i].session == session) return true;
     return false;
 }
 
-void lms_agent_ack(unsigned int id) {
+void lms_agent_ack_state(unsigned int id, unsigned int session, const char* state) {
     if (!id) return;
-    remember_ack(id);
+    remember_ack(id, session);
     lms_msg_t m;
     lms_msg_init(&m, LMS_T_MSG_ACK);
     lms_msg_add_int(&m, "id", (long long)id);
-    lms_msg_add(&m, "state", "confirmed");
+    if (session) lms_msg_add_int(&m, "s", (long long)session);
+    lms_msg_add(&m, "state", state && state[0] ? state : "confirmed");
     send_msg(&m);
     lms_msg_free(&m);
+}
+
+void lms_agent_ack(unsigned int id, unsigned int session) {
+    lms_agent_ack_state(id, session, "confirmed");
 }
 
 void lms_agent_checkin_req(void) {
@@ -205,18 +216,14 @@ void lms_agent_checkin_req(void) {
 bool lms_agent_in_checkin(void) { return a.inCheckin; }
 bool lms_agent_connected(void) { return a.connected; }
 
+/* 只置标志，不在这里关 socket。
+   连接线程此刻可能正阻塞在 select/recv 里用着这个句柄；从 UI 线程把它关掉，
+   轻则读到已失效的句柄，重则句柄编号被系统复用给别的 socket 后串数据。
+   连接线程每轮都会看一眼标志，由它自己断开并马上重连。 */
 void lms_agent_reconnect(void) {
     if (!a.csInit) return;
-    EnterCriticalSection(&a.cs);
-    if (a.s != INVALID_SOCKET) closesocket(a.s);
-    a.s = INVALID_SOCKET;
-    a.connected = false;
-    lms_buf_clear(&a.in);
-    lms_buf_clear(&a.out);
-    a.nextRetry = 0;
-    a.retryMs = AGENT_RETRY_MIN;
-    LeaveCriticalSection(&a.cs);
     InterlockedIncrement(&a.reconnectSeq);
+    InterlockedExchange(&a.dropConn, 1);
     LOG_INFO("lms: reconnect requested");
 }
 
@@ -359,6 +366,10 @@ void lms_agent_apply_cfg(const char* payload, char* err, int errcap) {
         if (!err || !err[0]) set_err(err, errcap, "没有可应用的字段");
         return;
     }
+    /* 任何一个字段越界/格式错，整批都不落盘。
+       以前是"能用的先存、再回失败"，结果教师端显示失败、学生端却已经改了，
+       两边对不上，排查时谁也说不清学生机现在到底是什么配置。 */
+    if (err && err[0]) return;
 
     if (!config_save(&next, a.cfgPath)) {
         set_err(err, errcap, "配置写入失败");
@@ -432,6 +443,7 @@ void lms_agent_apply_guard(const char* payload, char* err, int errcap) {
         if (!err || !err[0]) set_err(err, errcap, "守护策略为空");
         return;
     }
+    if (err && err[0]) return;      /* 同上：有非法字段就整批拒绝 */
     if (!config_save(&next, a.cfgPath)) {
         set_err(err, errcap, "配置写入失败");
         return;
@@ -471,6 +483,262 @@ static void send_pong(void) {
     lms_msg_free(&m);
 }
 
+/* ------------------------------------------------------------------ */
+/* 批量更新：接收、落盘、校验                                          */
+/* ------------------------------------------------------------------ */
+
+/* 下载完成后只到 READY：老师点「生效」才会收到 UPD_APPLY。
+   学生机正在做题，自动重启会把人打断。 */
+static struct {
+    FILE*     f;
+    WCHAR     part[MAX_PATH * 2];   /* .part 的完整路径 */
+    unsigned  id;
+    int       total;
+    int       chunk;
+    int       next;                 /* 期望的下一块序号 */
+    long long size;
+    long long written;
+    char      sha256[65];
+    char      build[32];
+    char      arch[8];
+    bool      ready;                /* 校验通过，等生效 */
+    bool      applying;
+} s_upd;
+
+static void u2w_(const char* s, WCHAR* out, int cch) {
+    out[0] = L'\0';
+    if (!s || cch <= 0) return;
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, out, cch);
+    out[cch - 1] = L'\0';
+}
+
+static bool upd_dir(WCHAR* out, int cch) {
+    WCHAR prog[MAX_PATH] = L"";
+    if (!GetEnvironmentVariableW(L"ProgramData", prog, MAX_PATH)) return false;
+    _snwprintf(out, cch, L"%s\\LANTimeSync\\update", prog);
+    out[cch - 1] = L'\0';
+    return true;
+}
+
+static void upd_result(unsigned id, const char* state,
+                       const char* reason, const char* build) {
+    lms_msg_t m;
+    lms_msg_init(&m, LMS_T_UPD_RESULT);
+    lms_msg_add_int(&m, "id", (long long)id);
+    lms_msg_add(&m, "state", state);
+    if (reason && reason[0]) lms_msg_add(&m, "reason", reason);
+    if (build && build[0])   lms_msg_add(&m, "build", build);
+    send_msg(&m);
+    lms_msg_free(&m);
+}
+
+static void upd_ack(int seq, int pct) {
+    lms_msg_t m;
+    lms_msg_init(&m, LMS_T_UPD_ACK);
+    lms_msg_add_int(&m, "id", (long long)s_upd.id);
+    lms_msg_add_int(&m, "seq", seq);
+    lms_msg_add_int(&m, "pct", pct);
+    send_msg(&m);
+    lms_msg_free(&m);
+}
+
+static void upd_drop(void) {
+    if (s_upd.f) { fclose(s_upd.f); s_upd.f = NULL; }
+    if (s_upd.part[0]) DeleteFileW(s_upd.part);
+    memset(&s_upd, 0, sizeof(s_upd));
+}
+
+static void upd_on_begin(const char* payload) {
+    unsigned id = (unsigned)lms_msg_get_int(payload, "id", 0);
+    char build[32] = "", arch[8] = "", sha[65] = "";
+    lms_msg_get(payload, "build", build, sizeof(build));
+    lms_msg_get(payload, "arch", arch, sizeof(arch));
+    lms_msg_get(payload, "sha256", sha, sizeof(sha));
+    int total = lms_msg_get_int(payload, "total", 0);
+    int chunk = lms_msg_get_int(payload, "chunk", LMS_MAX_CHUNK);
+    long long size = lms_msg_get_int(payload, "size", 0);
+
+    upd_drop();
+
+    if (id == 0 || total <= 0 || chunk <= 0 || chunk > LMS_MAX_CHUNK ||
+        size <= 0 || !sha[0] || !build[0]) {
+        upd_result(id, "rejected", "包信息不完整", "");
+        return;
+    }
+
+    /* 二次校验：教师端的判断可能是过期的，这里以自身为准。 */
+    if (strcmp(arch, util_arch()) != 0) {
+        upd_result(id, "rejected", "架构不符", "");
+        return;
+    }
+    char self[32] = "";
+    util_self_build(self, sizeof(self));
+    int cmp = util_vercmp(self, build);
+    if (cmp > 0) {
+        /* 学生端比包还新：拒绝降级。同版本放行——教师端可能在做统一刷机。 */
+        upd_result(id, "rejected", "版本更高，不降级", self);
+        return;
+    }
+
+    WCHAR dir[MAX_PATH] = L"", path[MAX_PATH * 2] = L"";
+    if (!upd_dir(dir, MAX_PATH)) {
+        upd_result(id, "rejected", "读不到 ProgramData", "");
+        return;
+    }
+    CreateDirectoryW(dir, NULL);
+
+    WCHAR wbuild[32];
+    u2w_(build, wbuild, 32);
+    _snwprintf(path, MAX_PATH * 2, L"%s\\timesync-%ls.part", dir, wbuild);
+    path[MAX_PATH * 2 - 1] = L'\0';
+
+    if (_wfopen_s(&s_upd.f, path, L"wb") != 0 || !s_upd.f) {
+        s_upd.f = NULL;
+        upd_result(id, "failed", "无法写入更新目录", "");
+        return;
+    }
+    wcscpy(s_upd.part, path);
+
+    s_upd.id = id;
+    s_upd.total = total;
+    s_upd.chunk = chunk;
+    s_upd.next = 0;
+    s_upd.size = size;
+    s_upd.written = 0;
+    util_utf8_copy(s_upd.sha256, sizeof(s_upd.sha256), sha);
+    util_utf8_copy(s_upd.build, sizeof(s_upd.build), build);
+    util_utf8_copy(s_upd.arch, sizeof(s_upd.arch), arch);
+    s_upd.ready = false;
+
+    LOG_INFO("lms: update recv start %s (%lld bytes, %d chunks)",
+             build, size, total);
+
+    upd_ack(-1, 0);   /* 就绪，请求第 0 块 */
+}
+
+static void upd_on_chunk(const char* payload) {
+    if (!s_upd.f) return;
+
+    unsigned id = (unsigned)lms_msg_get_int(payload, "id", 0);
+    int seq = lms_msg_get_int(payload, "seq", -1);
+    if (id != s_upd.id) return;
+    /* 等于已收的下一块才写，重复块直接重发 ACK（教师端超时重发会撞上这里） */
+    if (seq < s_upd.next) { upd_ack(seq, (int)(s_upd.written * 100 / s_upd.size)); return; }
+    if (seq != s_upd.next) return;
+
+    static char b64[LMS_MAX_CHUNK * 2 + 8];
+    static unsigned char raw[LMS_MAX_CHUNK];
+    if (!lms_msg_get(payload, "data", b64, sizeof(b64))) {
+        upd_result(s_upd.id, "failed", "数据块超长", "");
+        upd_drop();
+        return;
+    }
+    int n = lms_b64_decode(b64, raw, sizeof(raw));
+    if (n <= 0) {
+        upd_result(s_upd.id, "failed", "数据块损坏", "");
+        upd_drop();
+        return;
+    }
+    if (fwrite(raw, 1, (size_t)n, s_upd.f) != (size_t)n) {
+        upd_result(s_upd.id, "failed", "写盘失败", "");
+        upd_drop();
+        return;
+    }
+
+    s_upd.written += n;
+    s_upd.next++;
+
+    int pct = s_upd.size > 0 ? (int)(s_upd.written * 100 / s_upd.size) : 0;
+    upd_ack(seq, pct);
+}
+
+static void upd_on_end(void) {
+    if (!s_upd.f) return;
+
+    fclose(s_upd.f);
+    s_upd.f = NULL;
+
+    if (s_upd.written != s_upd.size) {
+        upd_result(s_upd.id, "failed", "大小不符", "");
+        upd_drop();
+        return;
+    }
+
+    char path[MAX_PATH * 2] = "";
+    WideCharToMultiByte(CP_UTF8, 0, s_upd.part, -1, path, sizeof(path), NULL, NULL);
+
+    char sha[65] = "";
+    if (!util_sha256_file(path, sha, sizeof(sha)) || _stricmp(sha, s_upd.sha256) != 0) {
+        upd_result(s_upd.id, "failed", "校验值不符", "");
+        upd_drop();
+        return;
+    }
+
+    s_upd.ready = true;
+    LOG_INFO("lms: update downloaded %s, waiting for apply", s_upd.build);
+    upd_result(s_upd.id, "ready", "", s_upd.build);
+}
+
+/* 老师点「生效」：把 .part 交给 updater 副本，本进程退出，由它替换 exe。
+   不能自己覆盖自己——映像正在被映射。 */
+static void upd_on_apply(const char* payload) {
+    (void)payload;
+
+    if (!s_upd.ready || !s_upd.part[0]) {
+        upd_result(s_upd.id, "failed", "尚未下载完成", "");
+        return;
+    }
+    if (s_upd.applying) return;
+    s_upd.applying = true;
+
+    WCHAR self[MAX_PATH] = L"";
+    if (!GetModuleFileNameW(NULL, self, MAX_PATH)) {
+        upd_result(s_upd.id, "failed", "取不到自身路径", "");
+        return;
+    }
+
+    /* 副本必须换个文件名，否则和正在运行的映像同名，替换时会被占用 */
+    WCHAR tmpDir[MAX_PATH] = L"", upd[MAX_PATH * 2] = L"";
+    GetTempPathW(MAX_PATH, tmpDir);
+    _snwprintf(upd, MAX_PATH * 2, L"%stsupd_%lu.exe", tmpDir,
+               (unsigned long)GetCurrentProcessId());
+    upd[MAX_PATH * 2 - 1] = L'\0';
+
+    if (!CopyFileW(self, upd, FALSE)) {
+        upd_result(s_upd.id, "failed", "无法创建更新程序", "");
+        s_upd.applying = false;
+        return;
+    }
+
+    WCHAR cmd[MAX_PATH * 6] = L"";
+    _snwprintf(cmd, MAX_PATH * 6, L"\"%s\" --apply-update \"%s\" \"%s\" %lu",
+               upd, s_upd.part, self, (unsigned long)GetCurrentProcessId());
+    cmd[MAX_PATH * 6 - 1] = L'\0';
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    ZeroMemory(&pi, sizeof(pi));
+
+    if (!CreateProcessW(upd, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                        NULL, NULL, &si, &pi)) {
+        upd_result(s_upd.id, "failed", "无法启动更新程序", "");
+        DeleteFileW(upd);
+        s_upd.applying = false;
+        return;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    upd_result(s_upd.id, "applying", "", "");
+    LOG_INFO("lms: update apply started, exiting for replace");
+
+    /* 交给 UI 线程走正常退出流程（写退出标记、停 worker、销毁窗口）。
+       网络线程不能直接 DestroyWindow。 */
+    if (a.hwnd) PostMessage(a.hwnd, WM_LMS_UPDATE_APPLY, 0, 0);
+}
+
 static void dispatch(const char* payload) {
     const char* type = lms_msg_type(payload);
 
@@ -493,15 +761,17 @@ static void dispatch(const char* payload) {
     }
     if (strcmp(type, LMS_T_MSG) == 0) {
         unsigned int id = (unsigned int)lms_msg_get_int(payload, "id", 0);
-        if (id && seen_ack(id)) {
-            lms_agent_ack(id);
-            LOG_INFO("lms: duplicate message %u suppressed", id);
+        unsigned int sess = (unsigned int)lms_msg_get_int(payload, "s", 0);
+        if (id && seen_ack(id, sess)) {
+            lms_agent_ack(id, sess);
+            LOG_INFO("lms: duplicate message %u/%u suppressed", sess, id);
             return;
         }
         lms_ui_msg_t* m = (lms_ui_msg_t*)calloc(1, sizeof(*m));
         if (!m) return;
         m->kind = LMS_UI_MSG;
         m->id = id;
+        m->session = sess;
         m->need_ack = lms_msg_get_int(payload, "need_ack", 1);
         lms_msg_get(payload, "title", m->title, sizeof(m->title));
         lms_msg_get(payload, "body", m->body, sizeof(m->body));
@@ -551,6 +821,15 @@ static void dispatch(const char* payload) {
     if (strcmp(type, LMS_T_CHECKIN_STOP) == 0) {
         a.inCheckin = false;
         post_simple(LMS_UI_CHECKIN_STOP, payload);
+        return;
+    }
+    if (strcmp(type, LMS_T_UPD_BEGIN) == 0)  { upd_on_begin(payload); return; }
+    if (strcmp(type, LMS_T_UPD_CHUNK) == 0)  { upd_on_chunk(payload); return; }
+    if (strcmp(type, LMS_T_UPD_END) == 0)    { upd_on_end(); return; }
+    if (strcmp(type, LMS_T_UPD_APPLY) == 0)  { upd_on_apply(payload); return; }
+    if (strcmp(type, LMS_T_UPD_ABORT) == 0) {
+        if (s_upd.id) upd_result(s_upd.id, "failed", "教师端取消", "");
+        upd_drop();
         return;
     }
     if (strcmp(type, LMS_T_KICK) == 0) {
@@ -611,18 +890,36 @@ static bool try_connect(void) {
     lms_msg_t m;
     lms_msg_init(&m, LMS_T_HELLO);
     lms_msg_add(&m, "token", snap.link.token);
+    if (!snap.link.token[0] && a.retryMs == AGENT_RETRY_MIN)
+        LOG_WARN("lms: no shared token set; a rogue teacher would be trusted");
     lms_msg_add(&m, "ip", a.myIp);
     lms_msg_add(&m, "ips", a.myIps);
     lms_msg_add(&m, "host", a.myHost);
     lms_msg_add(&m, "user", a.myUser);
     lms_msg_add(&m, "ver", LMS_VER);
+    /* 文件版本与进程架构：更新包按这两项匹配。
+       ver 是协议版本，build 是 exe 的 FileVersion，两者不能混用——
+       协议没变但程序改了版本时，只有 build 会变。 */
+    char selfBuild[32] = "";
+    util_self_build(selfBuild, sizeof(selfBuild));
+    lms_msg_add(&m, "build", selfBuild[0] ? selfBuild : "0.0.0.0");
+    lms_msg_add(&m, "arch", util_arch());
+    /* 能力声明：教师端据此判断能否保证撤回生效（老学生端不发这个字段） */
+    lms_msg_add(&m, "cap", LMS_CAP_RECALL "," LMS_CAP_UPDATE);
     lms_msg_add_int(&m, "offset", (long long)a.st->last_offset_ms);
     lms_msg_add_int(&m, "synced", (long long)a.st->last_sync_sec);
+    /* 已处理过的消息键，教师端重连后据此避免重复推送。
+       ack.N 保持原来的纯 id（兼容老教师端解析），session 另开 ack.N.s。 */
     char key[16];
     for (int i = 0; i < a.recentN; i++) {
         _snprintf(key, sizeof(key), "ack.%d", i);
         key[sizeof(key) - 1] = '\0';
-        lms_msg_add_int(&m, key, (long long)a.recent[i]);
+        lms_msg_add_int(&m, key, (long long)a.recent[i].id);
+        if (a.recent[i].session) {
+            _snprintf(key, sizeof(key), "ack.%d.s", i);
+            key[sizeof(key) - 1] = '\0';
+            lms_msg_add_int(&m, key, (long long)a.recent[i].session);
+        }
     }
     send_msg(&m);
     lms_msg_free(&m);
@@ -636,6 +933,17 @@ static DWORD WINAPI agent_thread(LPVOID param) {
     LOG_INFO("lms: agent thread started");
 
     while (InterlockedCompareExchange(&a.stop, 0, 0) == 0) {
+        /* 设置变了（教师机地址/端口/密钥）：由本线程断开，再按新配置重连 */
+        if (InterlockedCompareExchange(&a.dropConn, 0, 0) != 0) {
+            InterlockedExchange(&a.dropConn, 0);
+            if (a.connected) {
+                disconnect("settings changed");
+            } else {
+                a.nextRetry = 0;
+                a.retryMs = AGENT_RETRY_MIN;
+            }
+        }
+
         if (!a.connected) {
             if (GetTickCount() >= a.nextRetry) try_connect();
             else Sleep(100);
@@ -697,6 +1005,7 @@ void lms_agent_start(HWND hwnd, config_t* cfg, task_state_t* state,
     a.recentN = 0;
     a.inCheckin = false;
     a.ckSid[0] = a.ckName[0] = a.ckCls[0] = '\0';
+    InterlockedExchange(&a.dropConn, 0);
     memset(a.recent, 0, sizeof(a.recent));
     a.cfgPath[0] = '\0';
     if (cfgPath) {

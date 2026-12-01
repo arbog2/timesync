@@ -1,16 +1,28 @@
+#pragma code_page(65001)
 #include <windows.h>
 #include "resource.h"
 
-// Application icon (copied from icon-*.ico to avoid non-ASCII path issues in rc.exe)
-IDI_APP ICON "app.ico"
+// Per-target application icon.
+// The build compiles this file twice:
+//   rc /dSTUDENT_APP ...  -> student.res  (timesync.exe)
+//   rc /dTEACHER_APP ...  -> teacher.res  (teacher.exe)
+// Icons are kept in src/ because rc.exe resolves relative filenames from the
+// directory containing this .rc file.
+#ifdef TEACHER_APP
+IDI_APP ICON "teacher.ico"
+#else
+IDI_APP ICON "stu.ico"
+#endif
 
 // DPI-aware manifest: PerMonitorV2 + Common Controls v6
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
 
 // Version info
+#include "version.h"
+
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     1,0,0,0
-PRODUCTVERSION  1,0,0,0
+FILEVERSION     APP_VER_NUM
+PRODUCTVERSION  APP_VER_NUM
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -23,10 +35,14 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "LANTimeSync"
             VALUE "FileDescription",  "LAN Time Sync - 局域网时钟同步"
-            VALUE "FileVersion",      "1.0.0.0"
-            VALUE "ProductName",      "LAN Time Sync"
-            VALUE "ProductVersion",   "1.0.0.0"
+#ifdef TEACHER_APP
+            VALUE "OriginalFilename", "teacher.exe"
+#else
             VALUE "OriginalFilename", "timesync.exe"
+#endif
+            VALUE "FileVersion",      APP_VER_STR
+            VALUE "ProductName",      "LAN Time Sync"
+            VALUE "ProductVersion",   APP_VER_STR
         END
     END
     BLOCK "VarFileInfo"

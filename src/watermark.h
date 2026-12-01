@@ -37,6 +37,11 @@ void watermark_refresh(void);
    并清除可能残留的 TOPMOST 位。供 TaskbarCreated 与托盘重试定时器调用。 */
 void watermark_reanchor(void);
 
+/* 桌面模式下的自检兜底：窗口被藏起来或掉到 Progman 之下（Win7 切
+   Aero/Basic 主题、shell 重排 Z 序）时自动重画并重锚。
+   返回 true 表示这次做了修复。由界面线程的低频定时器调用。 */
+bool watermark_check(void);
+
 /* 当前水印窗口句柄；未显示时为 NULL。 */
 HWND watermark_hwnd(void);
 

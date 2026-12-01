@@ -4,3 +4,6 @@ bin/
 *.pdb
 *.ilk
 *.tmp
+
+# 项目记忆（个人工作日志，不进仓库）
+.workbuddy/

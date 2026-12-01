@@ -126,7 +126,8 @@ void lms_escape(const char* in, char* out, int cap) {
 void lms_unescape(const char* in, char* out, int cap) {
     int o = 0;
     if (cap <= 0) return;
-    for (const char* p = in ? in : ""; *p && o < cap - 1; p++) {
+    const char* p = in ? in : "";
+    for (; *p && o < cap - 1; p++) {
         if (*p == '\\' && p[1]) {
             p++;
             if (*p == 'n') out[o++] = '\n';
@@ -135,6 +136,17 @@ void lms_unescape(const char* in, char* out, int cap) {
         } else {
             out[o++] = *p;
         }
+    }
+    /* 被截断时不能停在半个汉字中间，否则界面转宽字符后是乱码 */
+    if (*p) {
+        int end = o;
+        while (end > 0 && ((unsigned char)out[end - 1] & 0xC0) == 0x80) end--;
+        if (end > 0) {
+            unsigned char lead = (unsigned char)out[end - 1];
+            int need = (lead >= 0xF0) ? 4 : (lead >= 0xE0) ? 3 : (lead >= 0xC0) ? 2 : 1;
+            if ((end - 1) + need > o) end--;
+        }
+        o = end;
     }
     out[o] = '\0';
 }
@@ -149,12 +161,32 @@ void lms_msg_init(lms_msg_t* m, const char* type) {
     lms_buf_append(&m->b, "\n", 1);
 }
 
+/* 边转义边追加。值可能远大于 LMS_MAX_UI_DATA（更新包的分块就是 20KB+），
+   以前先转义到 8KB 的固定缓冲，长值会被悄悄截断——发送端和接收端各截一次，
+   结果就是学生端收到的字节数永远小于文件大小。 */
+static void buf_append_escaped(lms_buf_t* b, const char* s) {
+    if (!s || !*s) return;
+    const char* run = s;
+    for (const char* p = s; ; p++) {
+        char c = *p;
+        if (c == '\0') {
+            if (p > run) lms_buf_append(b, run, (int)(p - run));
+            break;
+        }
+        if (c == '\\' || c == '\n' || c == '\r') {
+            if (p > run) lms_buf_append(b, run, (int)(p - run));
+            if (c == '\\')      lms_buf_append(b, "\\\\", 2);
+            else if (c == '\n') lms_buf_append(b, "\\n", 2);
+            else                lms_buf_append(b, "\\r", 2);
+            run = p + 1;
+        }
+    }
+}
+
 void lms_msg_add(lms_msg_t* m, const char* key, const char* val) {
-    char esc[LMS_MAX_UI_DATA];
-    lms_escape(val, esc, sizeof(esc));
     lms_buf_append(&m->b, key, (int)strlen(key));
     lms_buf_append(&m->b, "=", 1);
-    lms_buf_append(&m->b, esc, (int)strlen(esc));
+    buf_append_escaped(&m->b, val);
     lms_buf_append(&m->b, "\n", 1);
 }
 
@@ -195,12 +227,18 @@ bool lms_msg_get(const char* payload, const char* key, char* out, int cap) {
         int len = end ? (int)(end - line) : (int)strlen(line);
         while (len > 0 && line[len - 1] == '\r') len--;
         if (len > (int)klen && line[klen] == '=' && strncmp(line, key, klen) == 0) {
-            char raw[LMS_MAX_UI_DATA];
+            /* 值可能超过 LMS_MAX_UI_DATA（更新块 21KB+），不能再用 8KB 栈缓冲：
+               短值走栈，长值临时分配，否则长值会被截断成"看起来合法"的半个串。 */
             int vlen = len - (int)klen - 1;
-            if (vlen >= (int)sizeof(raw)) vlen = (int)sizeof(raw) - 1;
+            char small[1024];
+            char* raw = (vlen < (int)sizeof(small))
+                        ? small
+                        : (char*)malloc((size_t)vlen + 1);
+            if (!raw) return false;
             memcpy(raw, line + klen + 1, (size_t)vlen);
             raw[vlen] = '\0';
             lms_unescape(raw, out, cap);
+            if (raw != small) free(raw);
             return true;
         }
         if (!end) break;
@@ -323,4 +361,60 @@ bool lms_socket_error(SOCKET s) {
         return e != WSAEWOULDBLOCK;
     }
     return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* base64                                                              */
+/* ------------------------------------------------------------------ */
+
+static const char B64TAB[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+char* lms_b64_encode(const unsigned char* in, int n) {
+    if (!in || n <= 0) return NULL;
+    int outLen = ((n + 2) / 3) * 4;
+    char* out = (char*)malloc((size_t)outLen + 1);
+    if (!out) return NULL;
+
+    int o = 0;
+    for (int i = 0; i < n; i += 3) {
+        unsigned v = (unsigned)in[i] << 16;
+        if (i + 1 < n) v |= (unsigned)in[i + 1] << 8;
+        if (i + 2 < n) v |= (unsigned)in[i + 2];
+
+        out[o++] = B64TAB[(v >> 18) & 0x3F];
+        out[o++] = B64TAB[(v >> 12) & 0x3F];
+        out[o++] = (i + 1 < n) ? B64TAB[(v >> 6) & 0x3F] : '=';
+        out[o++] = (i + 2 < n) ? B64TAB[v & 0x3F] : '=';
+    }
+    out[o] = '\0';
+    return out;
+}
+
+int lms_b64_decode(const char* in, unsigned char* out, int cap) {
+    if (!in || !out || cap <= 0) return -1;
+
+    unsigned v = 0;
+    int bits = 0, o = 0;
+    for (const char* p = in; *p; p++) {
+        char c = *p;
+        int d;
+        if (c >= 'A' && c <= 'Z')      d = c - 'A';
+        else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') d = c - '0' + 52;
+        else if (c == '+')             d = 62;
+        else if (c == '/')             d = 63;
+        else if (c == '=')             break;
+        else if (c == '\r' || c == '\n') continue;
+        else return -1;                /* 非法字符：整块作废，不猜 */
+
+        v = (v << 6) | (unsigned)d;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (o >= cap) return -1;
+            out[o++] = (unsigned char)((v >> bits) & 0xFF);
+        }
+    }
+    return o;
 }

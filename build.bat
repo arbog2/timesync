@@ -58,16 +58,18 @@ if not exist "%OUT%" mkdir "%OUT%"
 
 REM Windows 7 SP1 target: 0x0601 = Win7 RTM/SP1, NTDDI 0x06010000.
 REM /SUBSYSTEM:WINDOWS,6.01 + /OSVERSION:6.1 set the PE minimum OS fields.
-set CFLAGS=/nologo /O1 /MT /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DWIN32_LEAN_AND_MEAN /D_WINSOCK_DEPRECATED_NO_WARNINGS /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /DNTDDI_VERSION=0x06010000
+set CFLAGS=/nologo /O1 /MT /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DWIN32_LEAN_AND_MEAN /D_WINSOCK_DEPRECATED_NO_WARNINGS /DFD_SETSIZE=512 /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /DNTDDI_VERSION=0x06010000
 set LFLAGS=/nologo /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS,6.01 /OSVERSION:6.1 /ENTRY:mainCRTStartup
-set LIBS=kernel32.lib user32.lib gdi32.lib advapi32.lib shell32.lib ws2_32.lib ntdll.lib ole32.lib comctl32.lib comdlg32.lib bcrypt.lib wtsapi32.lib userenv.lib setupapi.lib cfgmgr32.lib iphlpapi.lib
+set LIBS=version.lib kernel32.lib user32.lib gdi32.lib advapi32.lib shell32.lib ws2_32.lib ntdll.lib ole32.lib comctl32.lib comdlg32.lib bcrypt.lib wtsapi32.lib userenv.lib setupapi.lib cfgmgr32.lib iphlpapi.lib
 
 echo [build] toolset %MTOOLS%  SDK %SDKVER%  arch x64
 
 pushd "%ROOT%"
 if defined RC_EXE (
   echo [build] compiling resources...
-  "%RC_EXE%" /nologo /fo resource.res /i "%SDKINC%\um" /i "%SDKINC%\shared" src\resource.rc
+  "%RC_EXE%" /nologo /dSTUDENT_APP /fo student.res /i "%SDKINC%\um" /i "%SDKINC%\shared" src\resource.rc
+  if errorlevel 1 goto :fail
+  "%RC_EXE%" /nologo /dTEACHER_APP /fo teacher.res /i "%SDKINC%\um" /i "%SDKINC%\shared" src\resource.rc
   if errorlevel 1 goto :fail
 )
 
@@ -84,17 +86,17 @@ if errorlevel 1 goto :fail
 
 echo [build] compiling teacher sources...
 "%CL_EXE%" %CFLAGS% /I"%SDKINC%\um" /I"%SDKINC%\shared" /I"%SDKINC%\ucrt" /I"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\include" ^
-  /Isrc\third_party\sqlite /c src\lms_teacher.c src\lms_teachui.c src\lms_roster.c src\lms_inflate.c src\lms_zip.c src\lms_xlsx.c src\lms_db.c src\teacher_main.c
+  /Isrc\third_party\sqlite /c src\lms_teacher.c src\lms_teachui.c src\lms_roster.c src\lms_inflate.c src\lms_zip.c src\lms_xlsx.c src\lms_db.c src\lms_update.c src\teacher_main.c
 if errorlevel 1 goto :fail
 
 set "SHARED=util.obj config.obj config_extra.obj ntpserver.obj lms_net.obj"
 set "STUDENT= ntp.obj timeset.obj service.obj task.obj auth.obj startup.obj watermark.obj cguard.obj trayguard.obj netguard.obj lms_agent.obj lms_guard.obj lms_notify.obj lms_studentcfg.obj window.obj main.obj"
-set "TEACHER= lms_teacher.obj lms_teachui.obj lms_roster.obj lms_inflate.obj lms_zip.obj lms_xlsx.obj lms_db.obj sqlite3.obj teacher_main.obj"
+set "TEACHER= lms_teacher.obj lms_teachui.obj lms_roster.obj lms_inflate.obj lms_zip.obj lms_xlsx.obj lms_db.obj lms_update.obj sqlite3.obj teacher_main.obj"
 
 if defined RC_EXE (
   "%LINK_EXE%" %LFLAGS% /LIBPATH:"%SDKLIB%" /LIBPATH:"%SDKROOT%\Lib\%SDKVER%\ucrt\x64" ^
     /LIBPATH:"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\lib\x64" ^
-    %SHARED%%STUDENT% resource.res /OUT:"%OUT%\timesync_new.exe" %LIBS%
+    %SHARED%%STUDENT% student.res /OUT:"%OUT%\timesync_new.exe" %LIBS%
 ) else (
   "%LINK_EXE%" %LFLAGS% /LIBPATH:"%SDKLIB%" /LIBPATH:"%SDKROOT%\Lib\%SDKVER%\ucrt\x64" ^
     /LIBPATH:"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\lib\x64" ^
@@ -105,7 +107,7 @@ if errorlevel 1 goto :fail
 if defined RC_EXE (
   "%LINK_EXE%" %LFLAGS% /LIBPATH:"%SDKLIB%" /LIBPATH:"%SDKROOT%\Lib\%SDKVER%\ucrt\x64" ^
     /LIBPATH:"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\lib\x64" ^
-    %SHARED%%TEACHER% resource.res /OUT:"%OUT%\teacher_new.exe" %LIBS%
+    %SHARED%%TEACHER% teacher.res /OUT:"%OUT%\teacher_new.exe" %LIBS%
 ) else (
   "%LINK_EXE%" %LFLAGS% /LIBPATH:"%SDKLIB%" /LIBPATH:"%SDKROOT%\Lib\%SDKVER%\ucrt\x64" ^
     /LIBPATH:"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\lib\x64" ^
@@ -120,7 +122,7 @@ if errorlevel 1 (
   exit /b 0
 )
 
-del /q "%ROOT%\*.obj" "%ROOT%\resource.res" 2>nul
+del /q "%ROOT%\*.obj" "%ROOT%\resource.res" "%ROOT%\student.res" "%ROOT%\teacher.res" 2>nul
 echo.
 echo [OK] built %EXE%
 echo [OK] built %TEXE%

@@ -1,6 +1,8 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <tlhelp32.h>
+#include <wtsapi32.h>
+#include <userenv.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -9,7 +11,7 @@
 #include "util.h"
 #include "service.h"
 
-#define GUARD_MAX_PROC  512
+#define GUARD_MAX_PROC  2048   /* 超出部分不会被扫描，黑名单会漏杀；给足余量 */
 #define GUARD_SCAN_MAX  60000
 
 typedef struct {
@@ -34,6 +36,7 @@ static struct {
     DWORD  lastSvcCheck;
     DWORD  keepWin[16];
     int    keepCnt[16];
+    DWORD  keepPid[16];        /* 守护自己拉起的进程，用来判断"还活着没" */
     DWORD  killLog[32];
     DWORD  keepLog[16];
 } g;
@@ -80,6 +83,8 @@ static void query_path(DWORD pid, char* out, int cap) {
     CloseHandle(h);
 }
 
+static DWORD s_truncLog;
+
 static int snapshot(guard_proc_t* arr, int cap) {
     int n = 0;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -90,7 +95,14 @@ static int snapshot(guard_proc_t* arr, int cap) {
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (n >= cap) break;
+            if (n >= cap) {
+                DWORD now = GetTickCount();
+                if (s_truncLog == 0 || now - s_truncLog > 60000) {
+                    LOG_ERROR("guard: process table full (%d), some processes are NOT scanned", cap);
+                    s_truncLog = now;
+                }
+                break;
+            }
             arr[n].pid = pe.th32ProcessID;
             to_utf8(pe.szExeFile, arr[n].name, sizeof(arr[n].name));
             lower_ascii(arr[n].name);
@@ -102,24 +114,113 @@ static int snapshot(guard_proc_t* arr, int cap) {
     return n;
 }
 
+/* 路径最后一段（文件名）。\\ 和 / 都认：手写配置里两种斜杠都出现过，
+   只认一种的话，用另一种写的路径会被当成"不是路径"，后面全判错。 */
+static const char* path_base(const char* p) {
+    const char* a = strrchr(p, '\\');
+    const char* b = strrchr(p, '/');
+    const char* r = a > b ? a : b;
+    return r ? r + 1 : p;
+}
+
 static bool path_matches(const char* entry, const char* path, const char* name) {
     if (!entry || !entry[0]) return false;
-    if (strchr(entry, '\\')) {
+    bool isPath = strchr(entry, '\\') || strchr(entry, '/');
+    if (isPath) {
         /* 全路径条目：路径拿不到时按文件名兜底，避免"权限不够 = 判定没运行"
            导致把已经在跑的进程重复拉起。 */
         if (path && path[0]) return _stricmp(entry, path) == 0;
-        const char* base = strrchr(entry, '\\');
-        return base && _stricmp(base + 1, name) == 0;
+        return _stricmp(path_base(entry), name) == 0;
     }
     return _stricmp(entry, name) == 0;
 }
 
 static bool entry_is_running(const guard_cfg_t* p, int idx, guard_proc_t* procs, int n) {
+    /* 守护自己拉起的进程还活着，就绝不再拉一个。
+       只按路径比对会漏判：Win11 的记事本这类 Store 应用会被系统重定向到
+       WindowsApps 下面，实际路径和配置里写的对不上，于是每一轮都当成
+       "没在运行"，一秒钟就能拉起一堆。PID 可能被别的进程复用，所以再核一下名字。 */
+    if (g.keepPid[idx]) {
+        const char* base = path_base(p->keep[idx]);
+        bool alive = false;
+        for (int i = 0; i < n; i++) {
+            if (procs[i].pid == g.keepPid[idx] && _stricmp(procs[i].name, base) == 0) {
+                alive = true;
+                break;
+            }
+        }
+        if (alive) return true;
+        g.keepPid[idx] = 0;
+    }
+
     for (int i = 0; i < n; i++) {
         if (path_matches(p->keep[idx], procs[i].path, procs[i].name))
             return true;
     }
     return false;
+}
+
+/* 取一个"普通用户"令牌：
+   1) 优先当前登录会话的用户令牌 —— 服务在 session 0，直接 CreateProcess
+      拉起的程序学生根本看不见，而且那是 SYSTEM 权限；
+   2) 没有交互用户（无人登录）时退回去掉特权的受限令牌，仍然不提权。
+
+   为什么要降权：配置文件和 exe 放在用户可写目录时，学生能改 [guard] keep。
+   以前那会用 SYSTEM 执行任意程序（本地提权）；降权后最坏也只是以他自己
+   的权限跑一个程序，等于他自己双击，危害归零。 */
+static HANDLE pick_user_token(void) {
+    DWORD sid = WTSGetActiveConsoleSessionId();
+    HANDLE tok = NULL;
+    if (sid != 0xFFFFFFFF && WTSQueryUserToken(sid, &tok) && tok)
+        return tok;
+
+    HANDLE self = NULL, restricted = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
+                         &self)) {
+        if (!CreateRestrictedToken(self, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL,
+                                   &restricted))
+            restricted = NULL;
+        CloseHandle(self);
+    }
+    return restricted;
+}
+
+static DWORD spawn(const WCHAR* path) {
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.lpDesktop = (LPWSTR)L"winsta0\\default";   /* 要落在交互桌面，学生才看得见 */
+    ZeroMemory(&pi, sizeof(pi));
+
+    HANDLE tok = pick_user_token();
+    if (tok) {
+        void* env = NULL;
+        CreateEnvironmentBlock(&env, tok, FALSE);
+        BOOL ok = CreateProcessAsUserW(tok, path, NULL, NULL, NULL, FALSE,
+                                       CREATE_UNICODE_ENVIRONMENT, env, NULL, &si, &pi);
+        DWORD err = ok ? 0 : GetLastError();
+        if (env) DestroyEnvironmentBlock(env);
+        CloseHandle(tok);
+        if (ok) {
+            LOG_INFO("guard: started %ls (pid=%lu, user-session)",
+                     path, (unsigned long)pi.dwProcessId);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return pi.dwProcessId;
+        }
+        SetLastError(err);
+        LOG_WARN("guard: CreateProcessAsUser failed err=%lu, fallback to current token", err);
+    }
+
+    if (CreateProcessW(path, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        LOG_INFO("guard: started %ls (pid=%lu, fallback)",
+                 path, (unsigned long)pi.dwProcessId);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return pi.dwProcessId;
+    }
+    return 0;
 }
 
 static void start_entry(const guard_cfg_t* p, int idx, DWORD now) {
@@ -150,15 +251,9 @@ static void start_entry(const guard_cfg_t* p, int idx, DWORD now) {
         return;
     }
 
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    ZeroMemory(&pi, sizeof(pi));
-    if (CreateProcessW(wpath, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-        LOG_INFO("guard: restarted %s (pid=%lu)", p->keep[idx], (unsigned long)pi.dwProcessId);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+    DWORD pid = spawn(wpath);
+    if (pid) {
+        g.keepPid[idx] = pid;
         g.keepCnt[idx]++;
     } else {
         if (g.keepLog[idx] == 0 || now - g.keepLog[idx] > 60000) {
@@ -257,11 +352,6 @@ static DWORD WINAPI guard_thread(LPVOID param) {
             g.lastFileCheck = now;
             watch_config();
         }
-        if (!g.inService && now - g.lastSvcCheck >= 5000) {
-            g.lastSvcCheck = now;
-            svc_state_t st = service_query_state();
-            g.svcRunning = (st == SVC_RUNNING || st == SVC_START_PENDING);
-        }
 
         guard_cfg_t p;
         EnterCriticalSection(&g.cs);
@@ -278,6 +368,15 @@ static DWORD WINAPI guard_thread(LPVOID param) {
         g.lastScan = now;
 
         scan(&p);
+
+        /* 服务状态查询放在扫描之后：OpenSCManager 在某些机器上会卡上十几秒，
+           放在循环开头会把第一轮保活整个拖慢。未安装服务时这一步只是确认
+           "托盘自己兜底"，晚几秒知道没有影响。 */
+        if (!g.inService && now - g.lastSvcCheck >= 5000) {
+            g.lastSvcCheck = now;
+            svc_state_t st = service_query_state();
+            g.svcRunning = (st == SVC_RUNNING || st == SVC_START_PENDING);
+        }
     }
 
     LOG_INFO("guard: thread stopped");
@@ -306,6 +405,7 @@ void lms_guard_start(config_t* cfg, const char* cfgPath, bool in_service) {
     g.lastSvcCheck = 0;
     memset(g.keepWin, 0, sizeof(g.keepWin));
     memset(g.keepCnt, 0, sizeof(g.keepCnt));
+    memset(g.keepPid, 0, sizeof(g.keepPid));
     memset(g.killLog, 0, sizeof(g.killLog));
     memset(g.keepLog, 0, sizeof(g.keepLog));
     InterlockedExchange(&g.stop, 0);

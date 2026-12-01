@@ -132,8 +132,13 @@ def main():
 
     send_frame(conn, msg("HELLO_OK", tver="1.0.0", time=int(time.time())))
 
+    # 教师端会话号：id 只在一次教师端进程内唯一，学生端按 (session,id) 去重和撤回。
+    # 每次跑脚本都换一个，避免学生端把上次跑过的同 id 消息当成重复直接 ACK。
+    sess = int(time.time()) & 0x7FFF or 1
+    base = int(time.time() * 1000) & 0xFFFF or 1
+
     # 1) 需确认消息
-    send_frame(conn, msg("MSG", id=101, need_ack=1,
+    send_frame(conn, msg("MSG", id=base, s=sess, need_ack=1,
                          title="考试须知",
                          body="请仔细阅读考试须知。\n第一场考试 9:00 开始，迟到 15 分钟不得入场。"))
     time.sleep(1.5)
@@ -183,6 +188,31 @@ def main():
 
     send_frame(conn, msg("CHECKIN_STOP", reason="测试结束"))
     time.sleep(0.5)
+
+    # 5) 消息撤回：弹出后不点确认，直接 CLEAR，卡片应消失并回执 revoked
+    rid = base + 1
+    send_frame(conn, msg("MSG", id=rid, s=sess, need_ack=1,
+                         title="撤回测试", body="这条消息马上会被撤回，卡片应自动关闭。"))
+    time.sleep(1.2)
+    hwnd = user32.FindWindowW("LMSNotifyCard", None)
+    print("  msg card before recall:", hwnd)
+    if not hwnd:
+        print("  !! recall case: card did not appear")
+        return 8
+
+    send_frame(conn, msg("MSG_CLEAR", id=rid, s=sess, why="recall"))
+    time.sleep(1.2)
+    hwnd = user32.FindWindowW("LMSNotifyCard", None)
+    print("  msg card after recall:", hwnd)
+    if hwnd:
+        print("  !! recall case: card still on screen")
+        return 9
+
+    ack = wait_for(conn, "MSG_ACK", 5)
+    if not ack or "revoked" not in ack:
+        print("  !! recall case: missing revoked ack")
+        return 10
+    print("  recall ack:", ack.replace("\n", " | "))
 
     conn.close()
     srv.close()

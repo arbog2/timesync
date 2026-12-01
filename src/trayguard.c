@@ -36,7 +36,9 @@ static void build_quit_mark_path(void) {
     char p[MAX_PATH] = "";
     _snprintf(p, sizeof(p), "%s\\LANTimeSync\\tray.quit", prog);
     p[sizeof(p) - 1] = '\0';
-    MultiByteToWideChar(CP_UTF8, 0, p, -1, s_quitMark, MAX_PATH);
+    /* p 是 ANSI（prog 来自 GetEnvironmentVariableA）；按 CP_UTF8 解会让
+       ProgramData 含中文时转换失败，退出标记路径变空、防重启失效。 */
+    MultiByteToWideChar(CP_ACP, 0, p, -1, s_quitMark, MAX_PATH);
     s_quitMark[MAX_PATH - 1] = L'\0';
 }
 

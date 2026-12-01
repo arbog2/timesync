@@ -23,8 +23,13 @@ void lms_agent_reconnect(void);
 /* 本机身份（机器名 / 主 IP），用于设置窗口展示 */
 void lms_agent_identity(char* host, int hcap, char* ip, int icap);
 
-/* 学生点了「确认」/「签到」 */
-void lms_agent_ack(unsigned int id);
+/* 学生点了「确认」/「签到」。
+   session 为该消息所属的教师端会话号（老的教师端不带时为 0），
+   与 id 一起构成去重键：教师端重启后 id 会从 1 重来，只比 id 会把
+   上一轮的旧消息误判成重复。 */
+void lms_agent_ack(unsigned int id, unsigned int session);
+/* 撤回回执：state 目前用 "revoked"。学生端按 id+session 关掉卡片后调用。 */
+void lms_agent_ack_state(unsigned int id, unsigned int session, const char* state);
 void lms_agent_checkin_req(void);
 
 /* 在 UI 线程调用：应用教师端下发的配置 / 守护策略，并回 ACK */

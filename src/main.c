@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <shellapi.h>
 
 #include "util.h"
@@ -213,6 +214,106 @@ static void write_result_file(const char* path, const task_state_t* st) {
         DeleteFileW(wtmp);
 }
 
+/* ---------------- --apply-update ----------------
+   学生端收到老师的「生效」信号后，把自己复制成 %TEMP%\tsupd_<pid>.exe 再启动它，
+   原进程退出。副本等进程映像卸载后替换 exe，再拉起新版本。
+
+   为什么非要副本：正在运行的 exe 不能被删除或覆盖，但可以改名。
+   所以流程是 target → target.bak，再把 .part 放进 target。
+
+   注意服务进程（SYSTEM，同一个 timesync.exe）可能在跑：它不阻止改名，
+   但会让任何一步失败。所以每一步都落日志，失败时也必须把托盘拉起来，
+   绝不能留下"没有界面、也没有新版本"的机器。 */
+static void apply_update(const WCHAR* part, const WCHAR* target, DWORD parentPid) {
+    LOG_INFO("update: apply start part=%ls target=%ls pid=%lu",
+             part, target, (unsigned long)parentPid);
+
+    /* 先探一次目标目录能不能写。装在 Program Files 下时普通用户没有写权限，
+       rename 和 move 都会 err=5，日志里一眼能分清是权限还是别的。 */
+    {
+        WCHAR probe[MAX_PATH * 2] = L"";
+        _snwprintf(probe, MAX_PATH * 2, L"%s.wtest", target);
+        probe[MAX_PATH * 2 - 1] = L'\0';
+        HANDLE h = CreateFileW(probe, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_TEMPORARY, NULL);
+        DWORD e = GetLastError();
+        LOG_INFO("update: target dir writable = %s (err=%lu)",
+                 h != INVALID_HANDLE_VALUE ? "yes" : "NO", e);
+        if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); DeleteFileW(probe); }
+    }
+
+    HANDLE hp = OpenProcess(SYNCHRONIZE, FALSE, parentPid);
+    if (hp) {
+        DWORD w = WaitForSingleObject(hp, 30000);
+        LOG_INFO("update: parent wait=%lu", (unsigned long)w);
+        CloseHandle(hp);
+    } else {
+        LOG_WARN("update: OpenProcess(%lu) failed err=%lu",
+                 (unsigned long)parentPid, GetLastError());
+    }
+    Sleep(800);   /* 进程退出到映像卸载之间有个短窗口，等一拍再动文件 */
+
+    WCHAR bak[MAX_PATH * 2] = L"", cmd[MAX_PATH * 2] = L"", dir[MAX_PATH * 2] = L"";
+    _snwprintf(bak, MAX_PATH * 2, L"%s.bak", target);
+    bak[MAX_PATH * 2 - 1] = L'\0';
+
+    bool backed = false;
+    if (GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES) {
+        DeleteFileW(bak);
+        SetLastError(0);
+        backed = MoveFileExW(target, bak, MOVEFILE_REPLACE_EXISTING) != FALSE;
+        DWORD e = backed ? 0 : GetLastError();
+        LOG_INFO("update: rename target->bak ok=%d err=%lu", backed ? 1 : 0, e);
+        if (!backed) {
+            /* 只读属性会挡住改名；清掉再试一次 */
+            SetFileAttributesW(target, FILE_ATTRIBUTE_NORMAL);
+            SetLastError(0);
+            backed = MoveFileExW(target, bak, MOVEFILE_REPLACE_EXISTING) != FALSE;
+            e = backed ? 0 : GetLastError();
+            LOG_INFO("update: rename retry ok=%d err=%lu", backed ? 1 : 0, e);
+        }
+    }
+
+    /* 必须带 COPY_ALLOWED：part 在 ProgramData(C:)，程序可能装在 D:。
+       跨卷时 MoveFileEx 不带这个标志会直接返回 ERROR_NOT_SAME_DEVICE(17)，
+       表现就是"改名成功、放新文件失败、回滚"。 */
+    SetLastError(0);
+    bool placed = MoveFileExW(part, target,
+                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) != FALSE;
+    LOG_INFO("update: place part->target ok=%d err=%lu",
+             placed ? 1 : 0, placed ? 0 : GetLastError());
+
+    if (!placed && backed) {
+        /* 换不进去：把旧版本放回来，保证机器还能用 */
+        MoveFileExW(bak, target, MOVEFILE_REPLACE_EXISTING);
+        LOG_WARN("update: restored backup");
+    }
+
+    wcscpy(dir, target);
+    WCHAR* slash = wcsrchr(dir, L'\\');
+    if (slash) *slash = L'\0';
+    else wcscpy(dir, L".");
+
+    _snwprintf(cmd, MAX_PATH * 2, L"\"%s\" --tray", target);
+    cmd[MAX_PATH * 2 - 1] = L'\0';
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    ZeroMemory(&pi, sizeof(pi));
+
+    /* 成功失败都要拉起目标程序：否则学生机上托盘图标和水印一起消失，
+       老师只能去机器上手工修 */
+    if (CreateProcessW(target, cmd, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        LOG_INFO("update: tray started (%s)", placed ? "new version" : "old version");
+    } else {
+        LOG_ERROR("update: restart failed err=%lu", GetLastError());
+    }
+}
+
 int main(void) {
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
@@ -229,6 +330,10 @@ int main(void) {
     bool delete_cfg = false; /* --temp-config: remove the --config file after load */
     bool start_hidden = false; // --tray / --startup：自启时只进托盘，不弹主窗口
     bool wantTeacher = false;  // --teacher：提示改用 teacher.exe
+    bool doApplyUpdate = false;
+    WCHAR updPart[MAX_PATH * 2] = L"";
+    WCHAR updTarget[MAX_PATH * 2] = L"";
+    DWORD updParent = 0;
     for (int i = 1; i < nArgs; i++) {
         char b[128] = "";
         /* 参数超过缓冲区时 WideCharToMultiByte 返回 0 且不写入任何内容；
@@ -244,6 +349,14 @@ int main(void) {
         else if (strcmp(b, "--service-stop") == 0)  mode = "service-stop";
         else if (strcmp(b, "--tray") == 0 || strcmp(b, "--startup") == 0 || strcmp(b, "--hidden") == 0) start_hidden = true;
         else if (strcmp(b, "--teacher") == 0) wantTeacher = true;
+        else if (strcmp(b, "--apply-update") == 0 && i + 3 < nArgs) {
+            wcsncpy(updPart, argvW[++i], MAX_PATH * 2 - 1);
+            updPart[MAX_PATH * 2 - 1] = L'\0';
+            wcsncpy(updTarget, argvW[++i], MAX_PATH * 2 - 1);
+            updTarget[MAX_PATH * 2 - 1] = L'\0';
+            updParent = (DWORD)_wtoi(argvW[++i]);
+            doApplyUpdate = true;
+        }
         else if (strcmp(b, "--student") == 0) { /* 兼容旧脚本，忽略 */ }
         else if (strcmp(b, "--ntp-enable") == 0) mode = "ntp-enable";
         else if (strcmp(b, "--ntp-disable") == 0) mode = "ntp-disable";
@@ -272,6 +385,20 @@ int main(void) {
         }
     }
     LocalFree(argvW);
+
+    /* 更新副本：只做替换和重启，不加载配置、不起窗口。
+       它是 GUI 子系统程序，没有控制台，日志必须落文件才看得到。 */
+    if (doApplyUpdate) {
+        char prog[MAX_PATH] = "", logPath[MAX_PATH] = "";
+        if (GetEnvironmentVariableA("ProgramData", prog, sizeof(prog))) {
+            _snprintf(logPath, sizeof(logPath), "%s\\LANTimeSync\\update.log", prog);
+            logPath[sizeof(logPath) - 1] = '\0';
+        }
+        util_log_init(logPath[0] ? logPath : NULL, LOG_LEVEL_DEBUG);
+        apply_update(updPart, updTarget, updParent);
+        WSACleanup();
+        return 0;
+    }
 
     /* 教师端已经拆成 teacher.exe：这里明确告诉用户，而不是默默按学生端跑。 */
     if (wantTeacher) {

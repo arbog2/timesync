@@ -20,9 +20,21 @@
 #define DB_FILENAME "roster.db"
 
 static sqlite3* s_db;
-static char     s_path[MAX_PATH];
+/* sqlite3_open_v2 的文件名参数规定是 UTF-8，中文路径转完会比 ANSI 长 */
+static char     s_path[MAX_PATH * 3];
 
 const char* lms_db_file(void) { return s_path; }
+
+/* dir 是 ANSI（ProgramData 来自 GetEnvironmentVariableA，目录操作用 A 系列），
+   而 SQLite 只认 UTF-8 文件名。不转的话路径含中文就打不开库。 */
+static void db_path_utf8(const char* in, char* out, int cap) {
+    WCHAR w[MAX_PATH * 2];
+    out[0] = '\0';
+    if (!in || !in[0] || cap <= 0) return;
+    if (MultiByteToWideChar(CP_ACP, 0, in, -1, w, MAX_PATH * 2) <= 0) return;
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, out, cap, NULL, NULL);
+    out[cap - 1] = '\0';
+}
 
 static bool db_dir(char* out, int cap) {
     char prog[MAX_PATH] = "";
@@ -58,8 +70,10 @@ bool lms_db_open(char* err, int errcap) {
         util_ensure_program_dir();
     }
 
-    _snprintf(s_path, sizeof(s_path), "%s\\%s", dir, DB_FILENAME);
-    s_path[sizeof(s_path) - 1] = '\0';
+    char full[MAX_PATH + 32] = "";
+    _snprintf(full, sizeof(full), "%s\\%s", dir, DB_FILENAME);
+    full[sizeof(full) - 1] = '\0';
+    db_path_utf8(full, s_path, sizeof(s_path));
 
     if (sqlite3_open_v2(s_path, &s_db,
                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
@@ -84,14 +98,25 @@ bool lms_db_open(char* err, int errcap) {
         "  added_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))"
         ");"
         "CREATE INDEX IF NOT EXISTS idx_roster_cls ON roster(cls);"
-        "CREATE INDEX IF NOT EXISTS idx_roster_ip  ON roster(ip);"
-        "PRAGMA user_version=1;";
+        "CREATE INDEX IF NOT EXISTS idx_roster_ip  ON roster(ip);";
 
     if (!exec_sql(schema, err, errcap)) {
         sqlite3_close(s_db);
         s_db = NULL;
         return false;
     }
+
+    /* 版本号只在不对时才写。以前每次启动都执行 PRAGMA user_version=1，
+       等于每开一次程序就改一次库文件——内容没动，校验和却变了。 */
+    sqlite3_stmt* uv = NULL;
+    int version = -1;
+    if (sqlite3_prepare_v2(s_db, "PRAGMA user_version", -1, &uv, NULL) == SQLITE_OK) {
+        if (sqlite3_step(uv) == SQLITE_ROW) version = sqlite3_column_int(uv, 0);
+        sqlite3_finalize(uv);
+    }
+    if (version != 1)
+        exec_sql("PRAGMA user_version=1", NULL, 0);
+
     LOG_INFO("db: opened %s", s_path);
     return true;
 }
@@ -173,8 +198,7 @@ int lms_db_roster_load(lms_roster_row_t* rows, int cap, char* err, int errcap) {
             int dcap = (c == 0) ? (int)sizeof(r->cls) : (c == 1) ? (int)sizeof(r->sid)
                      : (c == 2) ? (int)sizeof(r->name) : (c == 3) ? (int)sizeof(r->ip)
                      : (int)sizeof(r->seat);
-            _snprintf(dst, (size_t)dcap, "%s", v ? (const char*)v : "");
-            dst[dcap - 1] = '\0';
+            util_utf8_copy(dst, dcap, v ? (const char*)v : "");
         }
         n++;
     }

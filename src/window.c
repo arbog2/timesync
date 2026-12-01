@@ -19,6 +19,7 @@
 #include "task.h"
 #include "timeset.h"
 #include "util.h"
+#include "version.h"
 #include "service.h"
 #include "ntpserver.h"
 #include "watermark.h"
@@ -39,8 +40,13 @@ static HFONT         s_hFont = NULL;
 #define WM_TRAYICON (WM_APP + 100)
 #define ID_TRAY     1
 #define TIMER_STATUS 1
+#define TIMER_WM_CHECK 96
 #define TIMER_TRAY_RETRY 97
 #define TIMER_ONCE_RESULT 98
+
+/* 水印自检间隔。切主题/explorer 重排 Z 序是低频事件，5 秒足够快，
+   又不至于让"遍历一次 Z 序"变成可测的负担。 */
+#define WM_CHECK_MS 5000
 /* 开机自启时计划任务往往跑在 Explorer/任务栏就绪之前，此时 NIM_ADD 直接失败。
    每 3 秒重试一次直到加上为止；开销只是一次 Shell_NotifyIcon 调用。 */
 #define TRAY_RETRY_MS 3000
@@ -300,9 +306,17 @@ LRESULT CALLBACK AboutWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if(hfBold) SendMessageW(s1,WM_SETFONT,(WPARAM)hfBold,TRUE);
             HWND s2=CreateWindowW(L"STATIC",L"局域网强制时钟同步（SNTP over UDP）",WS_CHILD|WS_VISIBLE|SS_CENTER,16,38,348,16,hwnd,NULL,GetModuleHandleW(NULL),NULL);
             SendMessageW(s2,WM_SETFONT,(WPARAM)hf,TRUE);
-            HWND s3=CreateWindowW(L"STATIC",L"作者：arbog",WS_CHILD|WS_VISIBLE|SS_CENTER,16,64,348,16,hwnd,NULL,GetModuleHandleW(NULL),NULL);
+            /* 版本号直接从 version.h 拼，不读资源也不写死：
+               教师端/学生端同一份宏，两边永远一致。 */
+            WCHAR wver[64] = L"";
+            _snwprintf(wver, 64, L"版本 %u.%u.%u.%u",
+                       APP_VER_MAJOR, APP_VER_MINOR, APP_VER_PATCH, APP_VER_BUILD);
+            wver[63] = L'\0';
+            HWND sVer=CreateWindowW(L"STATIC",wver,WS_CHILD|WS_VISIBLE|SS_CENTER,16,60,348,16,hwnd,NULL,GetModuleHandleW(NULL),NULL);
+            SendMessageW(sVer,WM_SETFONT,(WPARAM)hf,TRUE);
+            HWND s3=CreateWindowW(L"STATIC",L"作者：arbog",WS_CHILD|WS_VISIBLE|SS_CENTER,16,82,348,16,hwnd,NULL,GetModuleHandleW(NULL),NULL);
             SendMessageW(s3,WM_SETFONT,(WPARAM)hf,TRUE);
-            HWND s4=CreateWindowW(L"STATIC",L"江苏高中信息技术",WS_CHILD|WS_VISIBLE|SS_CENTER,16,84,348,16,hwnd,NULL,GetModuleHandleW(NULL),NULL);
+            HWND s4=CreateWindowW(L"STATIC",L"江苏高中信息技术",WS_CHILD|WS_VISIBLE|SS_CENTER,16,102,348,16,hwnd,NULL,GetModuleHandleW(NULL),NULL);
             SendMessageW(s4,WM_SETFONT,(WPARAM)hf,TRUE);
             // 可点击链接：优先用 SysLink，失败回退为普通 Static + 手型光标
             INITCOMMONCONTROLSEX icc2; icc2.dwSize=sizeof(icc2); icc2.dwICC=ICC_LINK_CLASS; InitCommonControlsEx(&icc2);
@@ -310,14 +324,14 @@ LRESULT CALLBACK AboutWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const WCHAR* aboutUrl = L"https://pd.qq.com/g/656378514005520142";
             int linkW = 0; { HDC hdcLink=GetDC(hwnd); HFONT old=(HFONT)SelectObject(hdcLink,hf); SIZE sz; GetTextExtentPoint32W(hdcLink, aboutUrl, (int)wcslen(aboutUrl), &sz); SelectObject(hdcLink,old); ReleaseDC(hwnd,hdcLink); linkW=sz.cx+8; }
             int linkX = (380 - linkW)/2; if(linkX<16) linkX=16;
-            HWND link=CreateWindowW(WC_LINK,L"<a href=\"https://pd.qq.com/g/656378514005520142\">https://pd.qq.com/g/656378514005520142</a>",WS_CHILD|WS_VISIBLE|WS_TABSTOP,linkX,108,linkW,16,hwnd,(HMENU)1001,GetModuleHandleW(NULL),NULL);
+            HWND link=CreateWindowW(WC_LINK,L"<a href=\"https://pd.qq.com/g/656378514005520142\">https://pd.qq.com/g/656378514005520142</a>",WS_CHILD|WS_VISIBLE|WS_TABSTOP,linkX,126,linkW,16,hwnd,(HMENU)1001,GetModuleHandleW(NULL),NULL);
             if(!link) {
-                link=CreateWindowW(L"STATIC",L"https://pd.qq.com/g/656378514005520142",WS_CHILD|WS_VISIBLE|SS_CENTER|SS_NOTIFY,16,108,348,16,hwnd,(HMENU)1001,GetModuleHandleW(NULL),NULL);
+                link=CreateWindowW(L"STATIC",L"https://pd.qq.com/g/656378514005520142",WS_CHILD|WS_VISIBLE|SS_CENTER|SS_NOTIFY,16,126,348,16,hwnd,(HMENU)1001,GetModuleHandleW(NULL),NULL);
                 SendMessageW(link,WM_SETFONT,(WPARAM)hf,TRUE);
             } else {
                 SendMessageW(link,WM_SETFONT,(WPARAM)hf,TRUE);
             }
-            HWND ok=CreateWindowW(L"BUTTON",L"确定",WS_CHILD|WS_VISIBLE|BS_DEFPUSHBUTTON|WS_TABSTOP,154,142,72,24,hwnd,(HMENU)IDOK,GetModuleHandleW(NULL),NULL);
+            HWND ok=CreateWindowW(L"BUTTON",L"确定",WS_CHILD|WS_VISIBLE|BS_DEFPUSHBUTTON|WS_TABSTOP,154,158,72,24,hwnd,(HMENU)IDOK,GetModuleHandleW(NULL),NULL);
             SendMessageW(ok,WM_SETFONT,(WPARAM)hf,TRUE);
             SetFocus(ok);
             return 0;
@@ -1599,6 +1613,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
                 SetTimer(hwnd, TIMER_TRAY_RETRY, TRAY_RETRY_MS, NULL);
             }
             SetTimer(hwnd, TIMER_STATUS, 1000, NULL);
+            /* 水印兜底自检：Win7 切 Aero/Basic 时分层表面会作废、Z 序会重排，
+               窗口过程里的消息是主路径，这里防止漏消息导致水印永久消失。 */
+            SetTimer(hwnd, TIMER_WM_CHECK, WM_CHECK_MS, NULL);
             refresh_status(hwnd);
             refresh_service_status(hwnd);
             refresh_ntp_status(hwnd);
@@ -1811,6 +1828,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
                    在托盘重试的同时顺手重锚，桌面建好后自动回到桌面正上方。 */
                 watermark_reanchor();
             }
+            else if (wp==TIMER_WM_CHECK) watermark_check();
             else if (wp==TIMER_ONCE_RESULT) poll_once_result(hwnd);
             else if (wp==99) { KillTimer(hwnd, 99); refresh_service_status(hwnd); refresh_ntp_status(hwnd); }
             return 0;
@@ -1832,6 +1850,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
         case WM_LMS_CFG_APPLIED:
             ui_load_from_cfg(hwnd);
             refresh_service_status(hwnd);
+            return 0;
+        case WM_LMS_UPDATE_APPLY:
+            /* 学生端要重启换程序：走与托盘"退出"完全相同的收尾路径。
+               先写退出标记，否则服务侧看门狗会在几十秒后把旧版本拉回来，
+               正好和 updater 的替换打架。新进程启动时会清掉这个标记。 */
+            trayguard_note_user_quit();
+            service_set_stopping();
+            DestroyWindow(hwnd);
             return 0;
         case WM_STARTUP_DONE: {
             startup_job_t* job = (startup_job_t*)lp;

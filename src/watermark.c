@@ -13,6 +13,12 @@
 #define WM_MIN_FONT   12
 #define WM_MAX_FONT   200
 
+/* Win7 从 Aero 切到 Basic 时会关掉 DWM 合成，系统给所有顶层窗口广播这条
+   消息（0x031E）。部分 SDK 的 winuser.h 里没有定义，这里兜一个。 */
+#ifndef WM_DWMCOMPOSITIONCHANGED
+#define WM_DWMCOMPOSITIONCHANGED 0x031E
+#endif
+
 static HWND      s_hwnd    = NULL;
 static HWND      s_host    = NULL;   /* 附着的桌面宿主窗口；NULL = 未附着 */
 static bool      s_onTop   = false;  /* true = 置顶模式（layer=top 或附着失败回退） */
@@ -280,6 +286,9 @@ static bool wm_paint(void) {
 /* 窗口                                                               */
 /* ------------------------------------------------------------------ */
 
+/* 定义在 wm_place_desktop_zorder 之后（需要用到它），窗口过程先声明。 */
+static void wm_resync(void);
+
 static LRESULT CALLBACK WmWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         /* 让鼠标事件整体穿透到下面的窗口。分层窗口本身对 alpha=0 的像素
@@ -295,11 +304,31 @@ static LRESULT CALLBACK WmWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             wm_paint();
             return 0;
 
-        case WM_SETTINGCHANGE:
-            /* 工作区变化（任务栏移动/尺寸变化）时上边距/右边距的参照点变了 */
-            if (lp && wcscmp((LPCWSTR)lp, L"WorkArea") == 0)
-                wm_paint();
+        case WM_DWMCOMPOSITIONCHANGED:
+        case WM_THEMECHANGED:
+            /* Win7 Aero <-> Basic 切换。DWM 一开一关，分层窗口的像素缓冲
+               就作废了；主题切换还会让 shell 重排一遍 Z 序。不在这里补一
+               次重画+重锚，水印就永久消失（只剩重启进程才能回来）。 */
+            LOG_INFO("theme/composition changed; repainting watermark");
+            wm_resync();
             return 0;
+
+        case WM_SETTINGCHANGE: {
+            /* 工作区变化（任务栏移动/尺寸变化）时上边距/右边距的参照点变了。
+               主题/视觉效果变化也会走这条广播，统一按 resync 处理：重画一次
+               的成本只是一张文字位图，且 UpdateLayeredWindow 是原子提交，
+               不会闪。节流 500ms——个别程序会连发几十条 WM_SETTINGCHANGE。 */
+            static DWORD last = 0;
+            const DWORD now = GetTickCount();
+            if (lp && wcscmp((LPCWSTR)lp, L"WorkArea") == 0) {
+                wm_paint();
+                last = now;
+            } else if (now - last > 500) {
+                last = now;
+                wm_resync();
+            }
+            return 0;
+        }
 
         case WM_DESTROY:
             wm_drop_font();
@@ -355,6 +384,34 @@ static bool wm_place_desktop_zorder(void) {
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     s_host = NULL;
     return false;
+}
+
+/* 水印现在是否被桌面窗口压在下面（沿 Z 序往"前"走，先撞到 Progman
+   就说明它在壁纸层之下——肉眼看到的就是水印没了）。 */
+static bool wm_below_desktop(void) {
+    if (!s_hwnd || !IsWindow(s_hwnd)) return false;
+    HWND desktop = FindWindowW(L"Progman", NULL);
+    if (!desktop || !IsWindow(desktop)) return false;
+    for (HWND h = GetWindow(s_hwnd, GW_HWNDPREV); h; h = GetWindow(h, GW_HWNDPREV))
+        if (h == desktop) return true;
+    return false;
+}
+
+/* 主题/DWM 合成状态变化后的统一修复：先按当前参数重画分层表面，再插回
+   桌面正上方。两件事都要做——
+     - Aero -> Basic 关掉 DWM 合成后，之前 UpdateLayeredWindow 提交的
+       表面会失效，不重画就是窗口在、整块全透明（"水印消失"）；
+     - 同一时刻窗口 Z 序被重建，水印可能掉到 Progman 之下被壁纸盖住，
+       不重锚就永远看不见（下一次重锚机会只有 Explorer 重启）。 */
+static void wm_resync(void) {
+    if (!s_hwnd || !IsWindow(s_hwnd)) return;
+    wm_paint();
+    if (s_onTop) {
+        /* 置顶模式不涉及桌面 Z 序，只保证窗口还在显示 */
+        if (!IsWindowVisible(s_hwnd)) ShowWindow(s_hwnd, SW_SHOWNOACTIVATE);
+    } else {
+        wm_place_desktop_zorder();   /* 内含 SWP_SHOWWINDOW */
+    }
 }
 
 static bool wm_create_window(HINSTANCE hInst) {
@@ -464,6 +521,22 @@ void watermark_reanchor(void) {
     s_host = NULL;
     wm_paint();
     wm_place_desktop_zorder();
+}
+
+/* 低频自检：桌面模式下（layered 表面失效、Z 序被重排、窗口被系统藏起来）
+   任何一条都会让水印"看不见但进程还在"。上面那些消息是主路径，这里是兜底，
+   由界面线程的定时器每几秒调一次。 */
+bool watermark_check(void) {
+    if (!s_hwnd || !IsWindow(s_hwnd)) return false;
+    if (s_onTop) return false;          /* 置顶模式不涉及桌面 Z 序 */
+
+    if (!IsWindowVisible(s_hwnd) || wm_below_desktop()) {
+        LOG_INFO("watermark lost its place (visible=%d, below_desktop=%d); resyncing",
+                 IsWindowVisible(s_hwnd) ? 1 : 0, wm_below_desktop() ? 1 : 0);
+        wm_resync();
+        return true;
+    }
+    return false;
 }
 
 bool watermark_apply(HINSTANCE hInst, const config_t* cfg) {

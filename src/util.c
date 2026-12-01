@@ -5,6 +5,8 @@
 #include <wchar.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <winver.h>
+#include <bcrypt.h>
 
 /* ------------------------------------------------------------------ */
 /* logging                                                            */
@@ -211,7 +213,9 @@ void util_ensure_program_dir(void) {
        目录可能由 SYSTEM（开机先跑的服务）或 /RL HIGHEST 任务先建好，
        那种情况下属主是 SYSTEM、普通用户写不进去——这正是要修的静默失败。 */
     WCHAR dirW[MAX_PATH] = L"";
-    if (MultiByteToWideChar(CP_UTF8, 0, dir, -1, dirW, MAX_PATH) > 0)
+    /* dir 来自 GetEnvironmentVariableA，是 ANSI。按 CP_UTF8 解会在路径含
+       非 ASCII 时转换失败，dirW 变空、DACL 直接跳过——授权静默失效。 */
+    if (MultiByteToWideChar(CP_ACP, 0, dir, -1, dirW, MAX_PATH) > 0)
         grant_users_modify(dirW);
 }
 
@@ -303,4 +307,148 @@ void util_unix_ms_to_filetime(uint64_t ms, FILETIME* ft) {
     u.QuadPart = (ms + 11644473600000ULL) * 10000ULL;
     ft->dwLowDateTime  = u.LowPart;
     ft->dwHighDateTime = u.HighPart;
+}
+
+void util_utf8_copy(char* dst, int cap, const char* src) {
+    if (!dst || cap <= 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t n = strlen(src);
+    if (n >= (size_t)cap) {
+        n = (size_t)cap - 1;
+        /* 回退到字符边界：UTF-8 的续字节形如 10xxxxxx */
+        while (n > 0 && (((unsigned char)src[n] & 0xC0) == 0x80)) n--;
+        /* 头字节声明了一个装不下的完整序列时，连头一起去掉 */
+        if (n > 0) {
+            unsigned char lead = (unsigned char)src[n - 1];
+            int need = (lead >= 0xF0) ? 4 : (lead >= 0xE0) ? 3 : (lead >= 0xC0) ? 2 : 1;
+            if ((size_t)(n - 1 + need) > (size_t)cap - 1) n--;
+        }
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+/* ------------------------------------------------------------------ */
+/* 版本 / 架构 / 哈希                                                  */
+/* ------------------------------------------------------------------ */
+
+bool util_file_build(const char* path, char* out, int cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!path || !path[0] || !out || cap <= 0) return false;
+
+    WCHAR wpath[MAX_PATH * 2] = L"";
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH * 2) <= 0) return false;
+
+    DWORD dummy = 0;
+    DWORD size = GetFileVersionInfoSizeW(wpath, &dummy);
+    if (size == 0) return false;   /* 没链接资源，或资源里没有 VERSIONINFO */
+
+    void* buf = malloc(size);
+    if (!buf) return false;
+
+    bool ok = false;
+    if (GetFileVersionInfoW(wpath, 0, size, buf)) {
+        VS_FIXEDFILEINFO* fi = NULL;
+        UINT len = 0;
+        if (VerQueryValueW(buf, L"\\", (LPVOID*)&fi, &len) &&
+            fi && len >= sizeof(VS_FIXEDFILEINFO) &&
+            fi->dwSignature == VS_FFI_SIGNATURE) {
+            char tmp[48];
+            _snprintf(tmp, sizeof(tmp), "%u.%u.%u.%u",
+                      (unsigned)HIWORD(fi->dwFileVersionMS),
+                      (unsigned)LOWORD(fi->dwFileVersionMS),
+                      (unsigned)HIWORD(fi->dwFileVersionLS),
+                      (unsigned)LOWORD(fi->dwFileVersionLS));
+            tmp[sizeof(tmp) - 1] = '\0';
+            util_utf8_copy(out, cap, tmp);
+            ok = true;
+        }
+    }
+    free(buf);
+    return ok;
+}
+
+bool util_self_build(char* out, int cap) {
+    char self[MAX_PATH * 2] = "";
+    WCHAR wpath[MAX_PATH] = L"";
+    if (!GetModuleFileNameW(NULL, wpath, MAX_PATH)) {
+        if (out && cap > 0) out[0] = '\0';
+        return false;
+    }
+    WideCharToMultiByte(CP_UTF8, 0, wpath, -1, self, sizeof(self), NULL, NULL);
+    return util_file_build(self, out, cap);
+}
+
+const char* util_arch(void) {
+#if defined(_M_X64) || defined(_M_AMD64)
+    return "x64";
+#elif defined(_M_ARM64)
+    return "arm64";
+#else
+    return "x86";
+#endif
+}
+
+bool util_sha256_file(const char* path, char* hex, int cap) {
+    if (hex && cap > 0) hex[0] = '\0';
+    if (!path || !path[0] || !hex || cap < 65) return false;
+
+    WCHAR wpath[MAX_PATH * 2] = L"";
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH * 2) <= 0) return false;
+
+    FILE* f = NULL;
+    if (_wfopen_s(&f, wpath, L"rb") != 0 || !f) return false;
+
+    BCRYPT_ALG_HANDLE  hAlg  = NULL;
+    BCRYPT_HASH_HANDLE hHash = NULL;
+    PUCHAR  obj  = NULL;
+    DWORD   objLen = 0, hashLen = 0, cb = 0;
+    unsigned char digest[32];
+    bool ok = false;
+
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, NULL, 0) != 0) goto done;
+    if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH,
+                          (PUCHAR)&objLen, sizeof(objLen), &cb, 0) != 0) goto done;
+    obj = (PUCHAR)malloc(objLen);
+    if (!obj) goto done;
+    if (BCryptGetProperty(hAlg, BCRYPT_HASH_LENGTH,
+                          (PUCHAR)&hashLen, sizeof(hashLen), &cb, 0) != 0) goto done;
+    if (hashLen != 32) goto done;
+    if (BCryptCreateHash(hAlg, &hHash, obj, objLen, NULL, 0, 0) != 0) goto done;
+
+    {
+        unsigned char buf[64 * 1024];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            if (BCryptHashData(hHash, buf, (ULONG)n, 0) != 0) goto done;
+        }
+        if (ferror(f)) goto done;   /* 读一半出错：结果不可信，别拿去比较 */
+    }
+    if (BCryptFinishHash(hHash, digest, 32, 0) != 0) goto done;
+
+    for (int i = 0; i < 32; i++)
+        _snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    hex[64] = '\0';
+    ok = true;
+
+done:
+    if (hHash) BCryptDestroyHash(hHash);
+    if (obj)   free(obj);
+    if (hAlg)  BCryptCloseAlgorithmProvider(hAlg, 0);
+    fclose(f);
+    return ok;
+}
+
+int util_vercmp(const char* a, const char* b) {
+    int va[4] = { 0, 0, 0, 0 };
+    int vb[4] = { 0, 0, 0, 0 };
+
+    if (a) sscanf(a, "%d.%d.%d.%d", &va[0], &va[1], &va[2], &va[3]);
+    if (b) sscanf(b, "%d.%d.%d.%d", &vb[0], &vb[1], &vb[2], &vb[3]);
+
+    for (int i = 0; i < 4; i++) {
+        if (va[i] > vb[i]) return 1;
+        if (va[i] < vb[i]) return -1;
+    }
+    return 0;
 }
