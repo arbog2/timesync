@@ -21,6 +21,7 @@
 #include "ntpserver.h"
 
 #define WM_LMS_TIMESRC_DONE (WM_APP + 120)
+#define WM_LMS_NTPSRV_DONE  (WM_APP + 121)
 
 #define IDC_CFG_TIME      4001
 #define IDC_CFG_WM        4002
@@ -85,6 +86,7 @@
 #define CLR_DANGER_BG   RGB(0xFF, 0xF1, 0xF0)
 #define CLR_DANGER_BD   RGB(0xFF, 0xD6, 0xD6)
 #define CLR_SUCCESS     RGB(0x00, 0xB4, 0x2A)
+#define CLR_WARN_BG     RGB(0xFF, 0xF7, 0xE8)   /* 缺勤行底色，比未签到稍浅 */
 
 enum { BTN_SECONDARY = 0, BTN_PRIMARY = 1, BTN_DANGER = 2 };
 
@@ -130,6 +132,10 @@ static HBRUSH s_brSurface;
 static HIMAGELIST s_rowHil;   /* 统一表格行高 */
 static bool  s_visReady;
 static void show_page(int idx);
+/* 定义在系统设置一节：切到该页时刷新"时钟服务"状态 */
+static void refresh_ntp_desc(void);
+/* 定义在签到明细一节，上课管理/批量管理列表排序也用它 */
+static void detail_sort(HWND lv, int col, int asc);
 static bool label_on_card(HWND h);
 static void fit_list_columns(HWND list, const int* base, int n, int max_pct);
 static LRESULT list_customdraw(LPARAM lp);
@@ -140,6 +146,12 @@ static char s_cfgPath[MAX_PATH];
 static task_state_t* s_state;
 
 static DWORD s_lastVer;
+static int   s_attOn, s_attOff;   /* 上课管理列表里实际画出来的在线/离线台数 */
+/* 列表排序状态：点列头切换，-1 表示按默认顺序（名单序 / 发现顺序） */
+static int   s_attSortCol = -1, s_attAsc = 1;
+static int   s_updSortCol = -1, s_updAsc = 1;
+/* 系统设置页的说明行：refresh_ntp_desc 要按状态改第 3 行，声明提前 */
+static HWND  s_sysDesc[4];
 static HWND  s_cfgDlg;
 static HWND  s_localDlg;
 static bool  s_standalone;
@@ -527,23 +539,19 @@ static void draw_button(const DRAWITEMSTRUCT* d) {
     bool alert = GetPropW(d->hwndItem, L"lmsAlert") != NULL;
     int kind = btn_kind(d->hwndItem);
 
-    COLORREF bg = CLR_SURFACE, bd = CLR_INPUT, fg = CLR_TEXT;
+    /* 全部按钮统一主色蓝：不同 kind 只影响语义，不再影响配色 */
+    (void)kind;
+    (void)alert;
+
+    COLORREF bg = CLR_PRIMARY, bd = CLR_PRIMARY, fg = CLR_SURFACE;
     if (dis) {
         bg = CLR_SOFT;
         bd = CLR_BORDER;
         fg = CLR_TEXT_OFF;
-    } else if (kind == BTN_PRIMARY) {
+    } else {
         bg = press ? CLR_PRIMARY_D : (hot ? CLR_PRIMARY_H : CLR_PRIMARY);
         bd = bg;
         fg = CLR_SURFACE;
-    } else if (kind == BTN_DANGER || alert) {
-        bg = press ? CLR_DANGER_BG : (hot ? CLR_DANGER_BG : CLR_SURFACE);
-        bd = CLR_DANGER_BD;
-        fg = CLR_DANGER;
-    } else {
-        bg = press ? CLR_PRESS : (hot ? CLR_HOVER : CLR_SURFACE);
-        bd = hot ? CLR_PRIMARY_H : CLR_INPUT;
-        fg = CLR_TEXT;
     }
 
     fill_solid(dc, &rc, label_on_card(d->hwndItem) ? CLR_SURFACE : CLR_BG);
@@ -555,8 +563,7 @@ static void draw_button(const DRAWITEMSTRUCT* d) {
     if (focus && !dis) {
         RECT fr = body;
         InflateRect(&fr, -S(3), -S(3));
-        stroke_rect(dc, fr.left, fr.top, fr.right, fr.bottom,
-                    kind == BTN_PRIMARY ? CLR_PRIMARY_H : CLR_FOCUS);
+        stroke_rect(dc, fr.left, fr.top, fr.right, fr.bottom, CLR_SURFACE);
     }
 
     WCHAR text[256] = L"";
@@ -715,7 +722,7 @@ static LRESULT CALLBACK FlatComboSub(HWND h, UINT msg, WPARAM wp, LPARAM lp,
 
 #define LMS_TABS 4
 static const WCHAR* k_tabNames[LMS_TABS] =
-    { L"上课管理", L"学生管理", L"批量更新", L"系统设置" };
+    { L"上课管理", L"学生管理", L"批量管理", L"系统设置" };
 static int s_navSel;
 static int s_navHover = -1;
 
@@ -1125,10 +1132,16 @@ static void add_row(const char* c[10]) {
         ListView_SetItemText(s_list, idx, i, w[i]);
 }
 
-static void list_text(int item, int col, char* out, int cap) {
+static void lv_text(HWND lv, int item, int col, char* out, int cap) {
     WCHAR w[512] = L"";
-    ListView_GetItemText(s_list, item, col, w, 512);
+    out[0] = '\0';
+    if (!lv) return;
+    ListView_GetItemText(lv, item, col, w, 512);
     w2u(w, out, cap);
+}
+
+static void list_text(int item, int col, char* out, int cap) {
+    lv_text(s_list, item, col, out, cap);
 }
 
 static void collect_selected(char ips[][46], int cap) {
@@ -1147,12 +1160,19 @@ static void collect_selected(char ips[][46], int cap) {
     if (n < cap) ips[n][0] = '\0';
 }
 
+/* 名单行找对应连接：优先在线的。
+   同一台机器可能残留一条已掉线的旧记录，按数组顺序先命中它就会把
+   在线机器显示成"离线"——优先 online 能挡住这种情况。 */
 static int peer_find(lms_peer_info_t* peers, int np, const char* sid, const char* ip) {
+    int fallback = -1;
     for (int i = 0; i < np; i++) {
-        if (sid[0] && strcmp(peers[i].sid, sid) == 0) return i;
-        if (ip[0] && strcmp(peers[i].ip, ip) == 0) return i;
+        bool hit = (sid[0] && strcmp(peers[i].sid, sid) == 0) ||
+                   (ip[0] && strcmp(peers[i].ip, ip) == 0);
+        if (!hit) continue;
+        if (peers[i].online) return i;
+        if (fallback < 0) fallback = i;
     }
-    return -1;
+    return fallback;
 }
 
 /* r 非空时按名单行的身份显示（班级/姓名/学号取自名单），状态仍用 peer 的。
@@ -1266,6 +1286,17 @@ static void refresh_list(void) {
 
     /* 恢复选中 */
     int count = ListView_GetItemCount(s_list);
+
+    /* 列表里画出来的在线/离线台数：和"离线整行灰掉"用的是同一口径，
+       老师看到的颜色和状态栏数字对得上。 */
+    s_attOn = s_attOff = 0;
+    for (int i = 0; i < count; i++) {
+        WCHAR w[16] = L"";
+        ListView_GetItemText(s_list, i, 0, w, 16);
+        if (wcscmp(w, L"离线") == 0 || wcscmp(w, L"未上线") == 0) s_attOff++;
+        else s_attOn++;
+    }
+
     for (int i = 0; i < count; i++) {
         char ip[64] = "";
         list_text(i, 2, ip, sizeof(ip));
@@ -1276,6 +1307,9 @@ static void refresh_list(void) {
             }
         }
     }
+
+    /* 重建后按当前排序列重排：这个列表每秒可能重建，排序状态不能丢 */
+    if (s_attSortCol >= 0) detail_sort(s_list, s_attSortCol, s_attAsc);
 
     SendMessageW(s_list, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(s_list, NULL, TRUE);
@@ -1326,6 +1360,13 @@ static void refresh_classes(void) {
 static void refresh_msg_stat(void) {
     HWND btn = ctl_of(s_hwnd, IDC_LMS_BTN_RECALL);
     lms_msg_info_t mi;
+
+    /* 常驻消息优先显示：它才是现在还挂在学生屏上的那条 */
+    if (lms_teacher_pin_active()) {
+        SetWindowTextW(s_msgStat, L"常驻消息显示中 · 点「撤回」关闭");
+        if (btn) EnableWindow(btn, TRUE);
+        return;
+    }
 
     if (!lms_teacher_last_msg(&mi)) {
         SetWindowTextW(s_msgStat, L"未发送消息");
@@ -1393,18 +1434,19 @@ static void update_stats(void) {
         WCHAR wv[64] = L"";
         u2w(view, wv, 64);
         if (attend_visible)
-            _snwprintf(w, 256, L"%ls · 在线 %d 台 · 名单 %d 人 · 已签到 %d · 未到 %d%s",
-                       wv, online, roster, signed_n, miss,
+            _snwprintf(w, 256, L"%ls · 在线 %d 台 · 离线 %d 台 · 名单 %d 人 · 已签到 %d · 未到 %d%s",
+                       wv, s_attOn, s_attOff, roster, signed_n, miss,
                        unbound > 0 ? L" · 另有机器不在本班名单" : L"");
         else
-            _snwprintf(w, 256, L"%ls · 在线 %d 台 · 名单 %d 人%s",
-                       wv, online, roster,
+            _snwprintf(w, 256, L"%ls · 在线 %d 台 · 离线 %d 台 · 名单 %d 人%s",
+                       wv, s_attOn, s_attOff, roster,
                        unbound > 0 ? L" · 另有机器不在本班名单" : L"");
     } else if (attend_visible) {
-        _snwprintf(w, 256, L"在线 %d 台 · 名单 %d 人 · 已签到 %d · 未到 %d",
-                   online, roster, signed_n, miss);
+        _snwprintf(w, 256, L"在线 %d 台 · 离线 %d 台 · 名单 %d 人 · 已签到 %d · 未到 %d",
+                   s_attOn, s_attOff, roster, signed_n, miss);
     } else {
-        _snwprintf(w, 256, L"在线 %d 台 · 名单 %d 人", online, roster);
+        _snwprintf(w, 256, L"在线 %d 台 · 离线 %d 台 · 名单 %d 人",
+                   s_attOn, s_attOff, roster);
     }
     w[255] = 0;
     SetWindowTextW(s_stat, w);
@@ -2002,6 +2044,40 @@ static DWORD WINAPI timesrc_thread(LPVOID p) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 开通本机时钟服务（和学生端同一个 ntp_enable）                       */
+/* ------------------------------------------------------------------ */
+
+/* 按钮在跑的时候置灰，防止连点起一堆提权子进程 */
+static volatile LONG s_ntpBusy;
+
+static void refresh_ntp_desc(void) {
+    if (!s_sysDesc[2]) return;
+
+    /* 状态带在说明后面：老师点完能立刻看到结果，不用再猜"到底开没开" */
+    const WCHAR* s = L"未开通";
+    switch (ntp_query_state()) {
+    case NTP_ENABLED_RUNNING:           s = L"已开通"; break;
+    case NTP_ENABLED_FIREWALL_BLOCKED:  s = L"已开通，但防火墙未放行 UDP 123"; break;
+    case NTP_ENABLED_STOPPED:           s = L"已配置，服务未启动"; break;
+    default: break;
+    }
+
+    WCHAR w[320];
+    _snwprintf(w, 320,
+        L"开通时钟服务：让本机充当 NTP 服务器（UDP 123），学生机可直接对本机对时。当前：%ls", s);
+    w[319] = L'\0';
+    SetWindowTextW(s_sysDesc[2], w);
+}
+
+static DWORD WINAPI ntp_srv_thread(LPVOID p) {
+    (void)p;
+    bool ok = ntp_enable();
+    DWORD err = ok ? 0 : GetLastError();
+    PostMessage(s_hwnd, WM_LMS_NTPSRV_DONE, ok ? 1 : 0, (LPARAM)err);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* 名单 / 签到                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -2270,6 +2346,64 @@ static int    s_dMissCard = -1, s_dDoneCard = -1;
 static DWORD s_detailVer;
 static lms_attend_row_t s_dRows[LMS_MAX_ROSTER];
 
+/* 明细列表的排序状态：列号 + 升序。col = -1 表示不排，保持名单原顺序。
+   两个列表各记一份——"未到"按机号排、"已签到"按签到时间排是常见用法。 */
+static int s_dMissCol = -1, s_dMissAsc = 1;
+static int s_dDoneCol = -1, s_dDoneAsc = 1;
+
+typedef struct { HWND lv; int col; int asc; } detail_sort_t;
+
+/* 规格化成 32 位无符号数；不是合法 IPv4 返回 false。 */
+static bool ip_to_u32(const WCHAR* s, unsigned* out) {
+    int a = 0, b = 0, c = 0, d = 0;
+    WCHAR tail = 0;
+    if (!s || swscanf(s, L"%d.%d.%d.%d%c", &a, &b, &c, &d, &tail) != 4) return false;
+    if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255)
+        return false;
+    *out = ((unsigned)a << 24) | ((unsigned)b << 16) | ((unsigned)c << 8) | (unsigned)d;
+    return true;
+}
+
+/* 纯数字串按数值比，其余按字符比：学号 "9" 不该排到 "10" 后面。
+   IP 按四段数值比：按字符串比会把 192.168.1.9 排到 192.168.1.10 后面。 */
+static int detail_text_cmp(const WCHAR* a, const WCHAR* b) {
+    unsigned ia = 0, ib = 0;
+    if (ip_to_u32(a, &ia) && ip_to_u32(b, &ib)) {
+        if (ia < ib) return -1;
+        if (ia > ib) return 1;
+        return 0;
+    }
+
+    WCHAR* ea = NULL;
+    WCHAR* eb = NULL;
+    long va = wcstol(a, &ea, 10);
+    long vb = wcstol(b, &eb, 10);
+    if (a[0] && ea && !*ea && b[0] && eb && !*eb) {
+        if (va < vb) return -1;
+        if (va > vb) return 1;
+        return 0;
+    }
+    return wcscmp(a, b);
+}
+
+static int CALLBACK detail_sort_cmp(LPARAM l1, LPARAM l2, LPARAM lp) {
+    detail_sort_t* c = (detail_sort_t*)lp;
+    WCHAR a[128] = L"", b[128] = L"";
+    ListView_GetItemText(c->lv, (int)l1, c->col, a, 128);
+    ListView_GetItemText(c->lv, (int)l2, c->col, b, 128);
+    int r = detail_text_cmp(a, b);
+    return c->asc ? r : -r;
+}
+
+static void detail_sort(HWND lv, int col, int asc) {
+    if (!lv || col < 0) return;
+    detail_sort_t c;
+    c.lv = lv;
+    c.col = col;
+    c.asc = asc;
+    ListView_SortItemsEx(lv, detail_sort_cmp, (LPARAM)&c);
+}
+
 static void detail_fill(void) {
     if (!s_detail) return;
 
@@ -2331,6 +2465,10 @@ static void detail_fill(void) {
         ListView_SetItemText(list, row, 2, wm);
         ListView_SetItemText(list, row, 3, (LPWSTR)(done ? wx : st));
     }
+
+    /* 每秒重建会打乱顺序，填完按当前排序列重排一次，排序状态才守得住 */
+    detail_sort(s_dMissList, s_dMissCol, s_dMissAsc);
+    detail_sort(s_dDoneList, s_dDoneCol, s_dDoneAsc);
 
     SendMessageW(s_dMissList, WM_SETREDRAW, TRUE, 0);
     SendMessageW(s_dDoneList, WM_SETREDRAW, TRUE, 0);
@@ -2497,14 +2635,32 @@ static LRESULT CALLBACK DetailProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (draw_ownerdraw((const DRAWITEMSTRUCT*)lp)) return 0;
         return DefWindowProcW(hwnd, msg, wp, lp);
 
-    case WM_NOTIFY:
-        if (((LPNMHDR)lp)->code == NM_CUSTOMDRAW) {
-            HWND h = ((LPNMHDR)lp)->hwndFrom;
+    case WM_NOTIFY: {
+        LPNMHDR nh = (LPNMHDR)lp;
+        if (nh->code == NM_CUSTOMDRAW) {
+            HWND h = nh->hwndFrom;
             if (h == s_dMissList || h == s_dDoneList) return list_customdraw(lp);
             if (h == ListView_GetHeader(s_dMissList) ||
                 h == ListView_GetHeader(s_dDoneList)) return header_customdraw(lp);
         }
+        /* 点列标题排序：同一列再点一次切升/降序，换列则从升序开始 */
+        if (nh->code == HDN_ITEMCLICK) {
+            LPNMHEADER hd = (LPNMHEADER)lp;
+            if (hd->hdr.hwndFrom == ListView_GetHeader(s_dMissList)) {
+                if (s_dMissCol == (int)hd->iItem) s_dMissAsc = !s_dMissAsc;
+                else { s_dMissCol = (int)hd->iItem; s_dMissAsc = 1; }
+                detail_sort(s_dMissList, s_dMissCol, s_dMissAsc);
+                return 0;
+            }
+            if (hd->hdr.hwndFrom == ListView_GetHeader(s_dDoneList)) {
+                if (s_dDoneCol == (int)hd->iItem) s_dDoneAsc = !s_dDoneAsc;
+                else { s_dDoneCol = (int)hd->iItem; s_dDoneAsc = 1; }
+                detail_sort(s_dDoneList, s_dDoneCol, s_dDoneAsc);
+                return 0;
+            }
+        }
         return DefWindowProcW(hwnd, msg, wp, lp);
+    }
 
     case WM_TIMER:
         if (wp == 1) {
@@ -2610,8 +2766,9 @@ static void send_message(bool all) {
     const char* ipp[256];
     for (int i = 0; i < nip; i++) ipp[i] = ips[i];
 
-    bool ack = checked(s_hwnd, IDC_LMS_MSG_ACK);
-    int n = lms_teacher_send_msg(ipp, nip, all, title, body, ack);
+    bool sticky = checked(s_hwnd, IDC_LMS_MSG_PIN);
+    bool ack = sticky ? false : checked(s_hwnd, IDC_LMS_MSG_ACK);
+    int n = lms_teacher_send_msg(ipp, nip, all, title, body, ack, sticky);
     if (n <= 0) {
         MessageBoxW(s_hwnd, L"没有在线学生收到这条消息，请检查目标是否在线。",
                     L"提示", MB_ICONINFORMATION);
@@ -2623,6 +2780,25 @@ static void send_message(bool all) {
 /* 撤回最近一条消息：学生端收到 MSG_CLEAR 后按 id+session 关掉卡片。 */
 static void recall_message(void) {
     lms_msg_info_t mi;
+
+    /* 有常驻消息时，「撤回」优先撤它：它才是屏幕上一直挂着的那条。
+       常驻消息没有 10 分钟限制，挂多久都能撤。 */
+    if (lms_teacher_pin_active()) {
+        if (MessageBoxW(s_hwnd,
+                L"撤回常驻消息？\n\n学生端右下角一直显示的那张卡片会立刻消失。",
+                L"确认撤回", MB_YESNO | MB_ICONQUESTION) != IDYES)
+            return;
+
+        int n = lms_teacher_recall_pin();
+        if (n < 0) {
+            MessageBoxW(s_hwnd, L"撤回失败：没有可撤回的常驻消息。", L"提示",
+                        MB_ICONWARNING);
+            return;
+        }
+        refresh_msg_stat();
+        return;
+    }
+
     if (!lms_teacher_last_msg(&mi)) {
         MessageBoxW(s_hwnd, L"没有可撤回的消息。", L"提示", MB_ICONINFORMATION);
         return;
@@ -2730,6 +2906,7 @@ static void show_page(int idx) {
     s_navSel = idx;
     if (s_nav) InvalidateRect(s_nav, NULL, FALSE);
     if (idx == 1) students_load();
+    if (idx == 3) refresh_ntp_desc();
 }
 
 /* ------------------------------------------------------------------ */
@@ -2767,11 +2944,14 @@ static void layout_att(void) {
     MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_TITLE), cx + S(40), listTop + S(40), cw - S(40), S(28), TRUE);
     MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_BODY_LBL), cx, listTop + S(80), S(36), S(20), TRUE);
 
-    int ackY = listTop + midH - S(84);
+    int ackY = listTop + midH - S(84) - S(26);
+    int typeY = ackY - S(26);
     int bodyTop = listTop + S(100);
-    int bodyH = ackY - S(12) - bodyTop;
+    int bodyH = typeY - S(10) - bodyTop;
     if (bodyH < S(60)) bodyH = S(60);
     MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_BODY), cx, bodyTop, cw, bodyH, TRUE);
+    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_ONCE), cx, typeY, S(92), S(22), TRUE);
+    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_PIN), cx + S(96), typeY, S(120), S(22), TRUE);
     MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_ACK), cx, ackY, cw, S(22), TRUE);
 
     /* 三个按钮等分：发给选中 / 全体广播 / 撤回。
@@ -2841,6 +3021,11 @@ static void build_att(HWND page) {
     SendMessageW(hBody, EM_SETLIMITTEXT, 590, 0);
     HWND ack = mk_check(page, IDC_LMS_MSG_ACK, L"需要学生点「确认」才放行", 816, 380, 288, 22);
     SendMessageW(ack, BM_SETCHECK, BST_CHECKED, 0);
+    /* 消息类型：一次消息走原来的确认/自动关闭；常驻消息不拦人、不确认，
+       右下角一直挂着，直到老师点撤回。默认一次消息。 */
+    HWND rOnce = mk_radio(page, IDC_LMS_MSG_ONCE, L"一次消息", 816, 354, 92, 22);
+    mk_radio(page, IDC_LMS_MSG_PIN, L"常驻消息（不拦人）", 912, 354, 190, 22);
+    SendMessageW(rOnce, BM_SETCHECK, BST_CHECKED, 0);
     /* 三个按钮等宽一行：撤回只作用于最近一条发送，位置放在发送旁边，
        避免老师发错后还要去别处找。 */
     mk_button_kind(page, IDC_LMS_BTN_SEND_SEL, L"发给选中", 816, 410, 92, 32, BTN_PRIMARY);
@@ -2948,7 +3133,6 @@ static void build_stu(HWND page) {
 /* ------------------------------------------------------------------ */
 
 static int  s_sysCard = -1, s_aboutCard = -1;
-static HWND s_sysDesc[3];
 static HWND s_sysAbout[3];
 
 static void layout_sys(void) {
@@ -2961,20 +3145,21 @@ static void layout_sys(void) {
     if (cardW < S(400)) cardW = S(400);
     int x = (W - cardW) / 2;
 
-    card_move_px(s_pageSys, s_sysCard, x, S(16), x + cardW, S(206));
-    card_move_px(s_pageSys, s_aboutCard, x, S(222), x + cardW, S(332));
+    card_move_px(s_pageSys, s_sysCard, x, S(16), x + cardW, S(230));
+    card_move_px(s_pageSys, s_aboutCard, x, S(246), x + cardW, S(356));
 
     MoveWindow(GetDlgItem(s_pageSys, IDC_LMS_BTN_CFG), x + S(16), S(60), S(128), S(34), TRUE);
     MoveWindow(GetDlgItem(s_pageSys, IDC_LMS_BTN_TIMESRC), x + S(156), S(60), S(128), S(34), TRUE);
-    MoveWindow(GetDlgItem(s_pageSys, IDC_LMS_BTN_LOCALCFG), x + S(296), S(60), S(128), S(34), TRUE);
+    MoveWindow(GetDlgItem(s_pageSys, IDC_LMS_BTN_NTPSRV), x + S(296), S(60), S(128), S(34), TRUE);
+    MoveWindow(GetDlgItem(s_pageSys, IDC_LMS_BTN_LOCALCFG), x + S(436), S(60), S(128), S(34), TRUE);
 
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         if (s_sysDesc[i])
             MoveWindow(s_sysDesc[i], x + S(16), S(112 + i * 24), cardW - S(32), S(20), TRUE);
     }
     for (int i = 0; i < 3; i++) {
         if (s_sysAbout[i])
-            MoveWindow(s_sysAbout[i], x + S(16), S(250 + i * 24), cardW - S(32), S(20), TRUE);
+            MoveWindow(s_sysAbout[i], x + S(16), S(274 + i * 24), cardW - S(32), S(20), TRUE);
     }
 }
 
@@ -2983,14 +3168,17 @@ static void build_sys(HWND page) {
     s_sysCard = mk_group(page, IDC_LMS_SYS_GROUP, L"教师端设置", 16, 16, 760, 190);
     mk_button_kind(page, IDC_LMS_BTN_CFG,      L"远程配置",   32, 60, 128, 34, BTN_PRIMARY);
     mk_button(page, IDC_LMS_BTN_TIMESRC,  L"一键时间源", 172, 60, 128, 34);
-    mk_button(page, IDC_LMS_BTN_LOCALCFG, L"本机设置",   312, 60, 128, 34);
+    mk_button(page, IDC_LMS_BTN_NTPSRV,   L"开通时钟服务", 312, 60, 128, 34);
+    mk_button(page, IDC_LMS_BTN_LOCALCFG, L"本机设置",   452, 60, 128, 34);
 
     s_sysDesc[0] = mk_label_ex(page, 0, L"远程配置：给选中/全部学生批量下发时间、水印、网络防护、进程守护参数。",
                                32, 112, 720, 20, 3);
-    s_sysDesc[1] = mk_label_ex(page, 0, L"一键时间源：把本机设为 NTP 源，并把地址广播给全班。",
+    s_sysDesc[1] = mk_label_ex(page, 0, L"一键时间源：开通本机时钟服务，并把本机地址下发给全班。",
                                32, 136, 720, 20, 3);
-    s_sysDesc[2] = mk_label_ex(page, 0, L"本机设置：监听端口与共享密钥，改完需重启 teacher.exe。",
+    s_sysDesc[2] = mk_label_ex(page, 0, L"开通时钟服务：让本机充当 NTP 服务器（UDP 123），学生机可直接对本机对时。",
                                32, 160, 720, 20, 3);
+    s_sysDesc[3] = mk_label_ex(page, 0, L"本机设置：监听端口与共享密钥，改完需重启 teacher.exe。",
+                               32, 184, 720, 20, 3);
 
     s_aboutCard = mk_group(page, 0, L"关于", 16, 222, 760, 110);
     s_sysAbout[0] = mk_label(page, 0, L"机房管理（教师端）· 独立程序 teacher.exe", 32, 250, 500, 20);
@@ -3309,6 +3497,33 @@ static void stu_delete_selected(void) {
 /* 表格自绘：扁平表头 + 选中行浅色底                                   */
 /* ------------------------------------------------------------------ */
 
+/* 批量管理页的设备表（列表数据源）。
+   声明提前到这里：下面 list_customdraw 画行颜色时要用它判断在线/离线。 */
+typedef struct {
+    char ip[46];
+    char host[64];
+    char cls[32];
+    char name[32];
+    bool online;            /* 运行态，不落盘 */
+} dev_ent_t;
+
+static dev_ent_t s_dev[LMS_MAX_PEERS];
+static int  s_dev_n;
+static bool s_dev_loaded;
+static char s_dev_ign[LMS_MAX_PEERS][46];   /* 本次运行内删掉、但机器还在线的 IP */
+static int  s_dev_ign_n;
+
+/* 批量管理页的列表句柄：list_customdraw 判行颜色时要用，声明提前 */
+static HWND s_updList;
+
+/* 每行的在线状态，行号与列表一一对应，upd_fill 每轮重写。
+   用平行数组而不是 LVITEM.lParam：后者要 LVM_GETITEMDATA，这版 SDK 头
+   里没导出，绕一圈不值得。 */
+static bool s_updRowOn[LMS_MAX_PEERS];
+
+/* 定义在下面「设备表」一节 */
+static void dev_load(void);
+
 static LRESULT list_customdraw(LPARAM lp) {
     LPNMLVCUSTOMDRAW cd = (LPNMLVCUSTOMDRAW)lp;
     switch (cd->nmcd.dwDrawStage) {
@@ -3316,10 +3531,40 @@ static LRESULT list_customdraw(LPARAM lp) {
         return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
     case CDDS_ITEMPREPAINT: {
         HWND lv = (HWND)cd->nmcd.hdr.hwndFrom;
+        int item = (int)cd->nmcd.dwItemSpec;
         UINT st = (UINT)SendMessageW(lv, LVM_GETITEMSTATE,
-                                     (WPARAM)cd->nmcd.dwItemSpec, LVIS_SELECTED);
+                                     (WPARAM)item, LVIS_SELECTED);
+
         cd->clrText = CLR_TEXT;
         cd->clrTextBk = (st & LVIS_SELECTED) ? CLR_PRIMARY_BG : CLR_SURFACE;
+
+        /* 离线机器整行灰掉：上课管理和批量管理两个列表都按这个口径，
+           一眼能看出哪几台现在没连上。选中色优先级更高，选中行不染色。 */
+        if (!(st & LVIS_SELECTED)) {
+            bool offline = false;
+            if (lv == s_list) {
+                WCHAR w[16] = L"";
+                ListView_GetItemText(lv, item, 0, w, 16);
+                offline = (wcscmp(w, L"离线") == 0 || wcscmp(w, L"未上线") == 0);
+            } else if (lv == s_updList) {
+                offline = !(item >= 0 && item < LMS_MAX_PEERS && s_updRowOn[item]);
+            }
+
+            if (offline) {
+                cd->clrTextBk = CLR_SOFT;
+                cd->clrText = CLR_TEXT_3;
+            } else if (lv == s_list) {
+                /* 上课管理的主列表按签到状态整行着色，不点任何按钮就能看出谁没签。
+                   只对 s_list 生效：学生管理、更新页、签到明细的第一列都不是状态，
+                   用同一套判断会误伤。 */
+                WCHAR w[32] = L"";
+                ListView_GetItemText(lv, item, 0, w, 32);
+                if (wcsncmp(w, L"未签", 2) == 0)
+                    cd->clrTextBk = CLR_DANGER_BG;      /* 未签到：浅红 */
+                else if (wcsncmp(w, L"缺勤", 2) == 0)
+                    cd->clrTextBk = CLR_WARN_BG;        /* 整场没来：浅黄 */
+            }
+        }
         return CDRF_NEWFONT;
     }
     case CDDS_POSTPAINT: {
@@ -3364,6 +3609,15 @@ static LRESULT header_customdraw(LPARAM lp) {
         GetClientRect(hdr, &rc);
         fill_solid(cd->hdc, &rc, CLR_HOVER);
 
+        /* 这个表头属于哪个列表？各列表各记一份排序状态，
+           没排过（-1）就不画箭头。 */
+        HWND owner = GetParent(hdr);
+        int  sortCol = -1, sortAsc = 1;
+        if (owner == s_dMissList)      { sortCol = s_dMissCol; sortAsc = s_dMissAsc; }
+        else if (owner == s_dDoneList) { sortCol = s_dDoneCol; sortAsc = s_dDoneAsc; }
+        else if (owner == s_list)      { sortCol = s_attSortCol; sortAsc = s_attAsc; }
+        else if (owner == s_updList)   { sortCol = s_updSortCol; sortAsc = s_updAsc; }
+
         int n = (int)SendMessageW(hdr, HDM_GETITEMCOUNT, 0, 0);
         for (int i = 0; i < n; i++) {
             RECT r;
@@ -3376,15 +3630,40 @@ static LRESULT header_customdraw(LPARAM lp) {
             hdi.cchTextMax = 128;
             SendMessageW(hdr, HDM_GETITEMW, (WPARAM)i, (LPARAM)&hdi);
 
+            int arrow = (i == sortCol && (r.right - r.left) > S(48));
             RECT tr = r;
             tr.left += S(4);
-            tr.right -= S(4);
+            tr.right -= arrow ? S(18) : S(4);   /* 给箭头留位置，别压住文字 */
             SetBkMode(cd->hdc, TRANSPARENT);
             SetTextColor(cd->hdc, CLR_TEXT_2);
             HGDIOBJ of = SelectObject(cd->hdc, s_fontBold);
             DrawTextW(cd->hdc, text, -1, &tr,
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             SelectObject(cd->hdc, of);
+
+            if (arrow) {
+                /* 升序 ▲、降序 ▼，画在标题右侧居中 */
+                int cx = r.right - S(11);
+                int cy = (r.top + r.bottom) / 2;
+                int hw = S(4), hh = S(3);
+                POINT pts[3];
+                if (sortAsc) {
+                    pts[0].x = cx - hw; pts[0].y = cy + hh;
+                    pts[1].x = cx + hw; pts[1].y = cy + hh;
+                    pts[2].x = cx;      pts[2].y = cy - hh;
+                } else {
+                    pts[0].x = cx - hw; pts[0].y = cy - hh;
+                    pts[1].x = cx + hw; pts[1].y = cy - hh;
+                    pts[2].x = cx;      pts[2].y = cy + hh;
+                }
+                HBRUSH br = CreateSolidBrush(CLR_PRIMARY);
+                HGDIOBJ ob = SelectObject(cd->hdc, br);
+                HGDIOBJ op = SelectObject(cd->hdc, GetStockObject(NULL_PEN));
+                Polygon(cd->hdc, pts, 3);
+                SelectObject(cd->hdc, op);
+                SelectObject(cd->hdc, ob);
+                DeleteObject(br);
+            }
         }
 
         RECT ln;
@@ -3404,17 +3683,30 @@ static bool is_main_header(HWND h) {
     if (!h) return false;
     if (s_list && h == ListView_GetHeader(s_list)) return true;
     if (s_stuList && h == ListView_GetHeader(s_stuList)) return true;
+    if (s_updList && h == ListView_GetHeader(s_updList)) return true;
     return false;
 }
 
 /* ------------------------------------------------------------------ */
-/* 页三：批量更新（独立页签，实时列出所有在线机器）                    */
+/* 页三：批量管理（独立页签，设备表 + 更新/重启）                      */
 /* ------------------------------------------------------------------ */
 
-static HWND s_updList;
+/* s_updList 的声明提前到了 list_customdraw 之前 */
 static HWND s_updPkgInfo;
 static HWND s_updStat;
-static int  s_updColW[6] = { 150, 110, 150, 90, 56, 220 };
+static HWND s_updScopeLbl;
+static HWND s_updScopeAll;
+static HWND s_updScopeSel;
+static HWND s_updScopeHint;
+static int  s_updFootCard = -1;      /* 底部动作条卡片（卡片池下标） */
+static int  s_updColW[7] = { 150, 110, 150, 90, 56, 200, 90 };
+
+/* 执行方式：全部行 vs 已勾选行。按钮本身不再分"选中/全部"两套，
+   范围只由这一个控件决定，避免两个入口各说各话。 */
+static bool upd_scope_all(void) {
+    HWND r = GetDlgItem(s_pageUpd, IDC_LMS_UPD_SCOPE_ALL);
+    return r && SendMessageW(r, BM_GETCHECK, 0, 0) == BST_CHECKED;
+}
 
 static void layout_upd(void) {
     if (!s_pageUpd) return;
@@ -3432,38 +3724,78 @@ static void layout_upd(void) {
     if (s_updPkgInfo)
         MoveWindow(s_updPkgInfo, m, top + S(5), W - m * 2 - btnW - S(12), S(22), TRUE);
 
+    /* 底部动作条高度固定：一行执行方式、一行四个动作、一行说明 */
+    int footH = S(112);
     int listTop = top + btnH + S(12);
-    int footH = S(76);
-    int listH = H - listTop - footH - m;
+    int listH = H - listTop - S(10) - footH - m;
     if (listH < S(120)) listH = S(120);
 
     if (s_updList) MoveWindow(s_updList, m, listTop, W - m * 2, listH, TRUE);
 
-    int by = listTop + listH + S(12);
-    MoveWindow(GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_START), m, by, S(120), S(32), TRUE);
-    MoveWindow(GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_APPLY), m + S(128), by, S(96), S(32), TRUE);
-    if (s_updStat)
-        MoveWindow(s_updStat, m + S(236), by + S(6), W - m * 2 - S(236), S(20), TRUE);
-    MoveWindow(GetDlgItem(s_pageUpd, IDC_LMS_UPD_HINT),
-               m, by + S(40), W - m * 2, S(20), TRUE);
+    int fy = listTop + listH + S(10);
+    int fh = H - m - fy;
+    if (fh < S(92)) fh = S(92);
+
+    if (s_updFootCard >= 0)
+        card_move_px(s_pageUpd, s_updFootCard, m, fy, W - m, fy + fh);
+
+    int px = m + S(16);              /* 卡片左内边 */
+    int pr = W - m - S(16);          /* 卡片右内边 */
+
+    /* 第一行：执行方式 + 在线统计 */
+    int r1 = fy + S(12);
+    if (s_updScopeLbl) MoveWindow(s_updScopeLbl, px, r1 + S(1), S(64), S(22), TRUE);
+    int rx = px + S(72);
+    if (s_updScopeAll) MoveWindow(s_updScopeAll, rx, r1, S(60), S(22), TRUE);
+    if (s_updScopeSel) MoveWindow(s_updScopeSel, rx + S(66), r1, S(60), S(22), TRUE);
+    if (s_updStat) {
+        int sx = rx + S(140);
+        int sw = pr - sx;
+        if (sw < S(80)) sw = S(80);
+        MoveWindow(s_updStat, sx, r1 + S(2), sw, S(20), TRUE);
+    }
+
+    /* 第二行：下发 / 生效 / 重启 / 删除，右侧是本次目标提示 */
+    int r2 = r1 + S(30);
+    HWND btns[4];
+    btns[0] = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_START);
+    btns[1] = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_APPLY);
+    btns[2] = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_REBOOT);
+    btns[3] = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_DEL);
+    int bx = px;
+    for (int i = 0; i < 4; i++) {
+        if (btns[i]) MoveWindow(btns[i], bx, r2, S(96), S(32), TRUE);
+        bx += S(96) + S(8);
+    }
+    if (s_updScopeHint) {
+        int hx = bx + S(6);
+        int hw = pr - hx;
+        if (hw < S(80)) hw = S(80);
+        MoveWindow(s_updScopeHint, hx, r2 + S(7), hw, S(20), TRUE);
+    }
+
+    /* 第三行：说明文字 */
+    HWND hint = GetDlgItem(s_pageUpd, IDC_LMS_UPD_HINT);
+    if (hint) MoveWindow(hint, px, r2 + S(38), pr - px, S(18), TRUE);
 
     /* 列宽按可用宽度重算，窗口拉宽后不留大片空白 */
     if (s_updList) {
         int avail = W - m * 2 - S(4);
         int sum = 0;
-        for (int i = 0; i < 6; i++) sum += s_updColW[i];
+        for (int i = 0; i < 7; i++) sum += s_updColW[i];
         int used = 0;
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 6; i++) {
             int cw = MulDiv(s_updColW[i], avail, sum);
             ListView_SetColumnWidth(s_updList, i, cw);
             used += cw;
         }
         int last = avail - used;
-        ListView_SetColumnWidth(s_updList, 5, last > S(120) ? last : S(120));
+        ListView_SetColumnWidth(s_updList, 6, last > S(76) ? last : S(76));
     }
 }
 
 static void build_upd(HWND page) {
+    dev_load();      /* 上次运行登记过的机器先铺进列表，不依赖它们这次是否上线 */
     s_updPkgInfo = mk_label_ex(page, IDC_LMS_UPD_PKG_INFO, L"未选择安装包",
                                16, 20, 600, 22, 2);
     mk_button(page, IDC_LMS_BTN_UPD_PICK, L"选择安装包…", 0, 0, 124, 30);
@@ -3475,8 +3807,9 @@ static void build_upd(HWND page) {
     SendMessageW(s_updList, WM_SETFONT, (WPARAM)s_font, TRUE);
     style_list(s_updList);
 
-    const WCHAR* cn[6] = { L"机器名", L"IP", L"班级 / 姓名", L"版本", L"架构", L"更新状态" };
-    for (int i = 0; i < 6; i++) {
+    const WCHAR* cn[7] = { L"机器名", L"IP", L"班级 / 姓名", L"版本", L"架构",
+                           L"更新状态", L"重启电脑" };
+    for (int i = 0; i < 7; i++) {
         LVCOLUMNW c;
         ZeroMemory(&c, sizeof(c));
         c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
@@ -3486,11 +3819,137 @@ static void build_upd(HWND page) {
         ListView_InsertColumn(s_updList, i, &c);
     }
 
-    mk_button_kind(page, IDC_LMS_BTN_UPD_START, L"下发到选中", 0, 0, 120, 32, BTN_PRIMARY);
-    mk_button(page, IDC_LMS_BTN_UPD_APPLY, L"生效", 0, 0, 96, 32);
+    /* 底部动作条：执行方式决定四个按钮打在谁身上，所以排在按钮上面 */
+    s_updFootCard = card_add(page, NULL, 16, 400, 900, 112);
+    s_updScopeLbl = mk_label_ex(page, IDC_LMS_UPD_SCOPE_LBL, L"执行方式", 0, 0, 64, 22, 1);
+    s_updScopeAll = mk_radio(page, IDC_LMS_UPD_SCOPE_ALL, L"全部", 0, 0, 60, 22);
+    s_updScopeSel = mk_radio(page, IDC_LMS_UPD_SCOPE_SEL, L"选中", 0, 0, 60, 22);
+    /* 默认「选中」：误点四个按钮时最多打到勾选的那几台 */
+    SendMessageW(s_updScopeSel, BM_SETCHECK, BST_CHECKED, 0);
+
+    mk_button_kind(page, IDC_LMS_BTN_UPD_START, L"下发", 0, 0, 96, 32, BTN_PRIMARY);
+    mk_button(page, IDC_LMS_BTN_UPD_APPLY,  L"生效", 0, 0, 96, 32);
+    mk_button(page, IDC_LMS_BTN_UPD_REBOOT, L"重启", 0, 0, 96, 32);
+    mk_button(page, IDC_LMS_BTN_UPD_DEL,    L"删除", 0, 0, 96, 32);
+
     s_updStat = mk_label_ex(page, IDC_LMS_UPD_STAT, L"", 0, 0, 420, 20, 2);
+    s_updScopeHint = mk_label_ex(page, IDC_LMS_UPD_SCOPE_HINT, L"", 0, 0, 300, 20, 3);
     mk_label_ex(page, IDC_LMS_UPD_HINT,
-        L"下载完成后不会自动安装：选中机器点「生效」才会重启并替换程序。", 0, 0, 700, 20, 3);
+        L"「下发」只传安装包，点「生效」才装；「重启」会重启整台电脑（签到中禁用）；"
+        L"「删除」只清列表，不动学生机。",
+        0, 0, 700, 18, 3);
+}
+
+/* ------------------------------------------------------------------ */
+/* 设备表：批量管理页的列表来源                                        */
+/* ------------------------------------------------------------------ */
+
+/* 学生端一上线就登记，掉线不删行、只在列表里灰显；记录落 devices.tsv，
+   teacher.exe 重启后还在。老师可以选中删除，清理不再用的机器。
+   数据结构声明在 list_customdraw 之前。 */
+
+static void dev_path(char* out, int cap) {
+    char prog[MAX_PATH] = "";
+    if (!GetEnvironmentVariableA("ProgramData", prog, sizeof(prog))) prog[0] = '\0';
+    if (prog[0]) _snprintf(out, cap, "%s\\LANTimeSync\\devices.tsv", prog);
+    else         _snprintf(out, cap, "devices.tsv");
+    out[cap - 1] = '\0';
+}
+
+static void dev_load(void) {
+    if (s_dev_loaded) return;
+    s_dev_loaded = true;
+
+    char path[MAX_PATH];
+    dev_path(path, sizeof(path));
+
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+
+    char line[256];
+    while (s_dev_n < LMS_MAX_PEERS && fgets(line, sizeof(line), f)) {
+        char* nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (!line[0]) continue;
+
+        char* t1 = strchr(line, '\t');
+        if (!t1) continue;
+        *t1++ = '\0';
+        char* t2 = strchr(t1, '\t');
+        if (t2) *t2++ = '\0';
+        char* t3 = t2 ? strchr(t2, '\t') : NULL;
+        if (t3) *t3++ = '\0';
+
+        dev_ent_t* d = &s_dev[s_dev_n++];
+        memset(d, 0, sizeof(*d));
+        util_utf8_copy(d->ip, sizeof(d->ip), line);
+        util_utf8_copy(d->host, sizeof(d->host), t1);
+        util_utf8_copy(d->cls, sizeof(d->cls), t2 ? t2 : "");
+        util_utf8_copy(d->name, sizeof(d->name), t3 ? t3 : "");
+    }
+    fclose(f);
+    LOG_INFO("devices: loaded %d row(s)", s_dev_n);
+}
+
+static void dev_save(void) {
+    char path[MAX_PATH], tmp[MAX_PATH];
+    dev_path(path, sizeof(path));
+    _snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    tmp[sizeof(tmp) - 1] = '\0';
+
+    FILE* f = fopen(tmp, "w");
+    if (!f) {
+        LOG_WARN("devices: cannot write %s", path);
+        return;
+    }
+    for (int i = 0; i < s_dev_n; i++)
+        fprintf(f, "%s\t%s\t%s\t%s\n", s_dev[i].ip, s_dev[i].host,
+                s_dev[i].cls, s_dev[i].name);
+    fclose(f);
+
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING))
+        DeleteFileA(tmp);
+}
+
+static int dev_find(const char* ip) {
+    if (!ip || !ip[0]) return -1;
+    for (int i = 0; i < s_dev_n; i++)
+        if (strcmp(s_dev[i].ip, ip) == 0) return i;
+    return -1;
+}
+
+static int dev_add(const char* ip, const char* host, const char* cls, const char* name) {
+    if (s_dev_n >= LMS_MAX_PEERS) return -1;
+    dev_ent_t* d = &s_dev[s_dev_n];
+    memset(d, 0, sizeof(*d));
+    util_utf8_copy(d->ip, sizeof(d->ip), ip);
+    util_utf8_copy(d->host, sizeof(d->host), host && host[0] ? host : "-");
+    util_utf8_copy(d->cls, sizeof(d->cls), cls ? cls : "");
+    util_utf8_copy(d->name, sizeof(d->name), name ? name : "");
+    return s_dev_n++;
+}
+
+static void dev_remove_at(int idx) {
+    if (idx < 0 || idx >= s_dev_n) return;
+    for (int i = idx; i + 1 < s_dev_n; i++) s_dev[i] = s_dev[i + 1];
+    s_dev_n--;
+}
+
+static bool dev_ignored(const char* ip) {
+    for (int i = 0; i < s_dev_ign_n; i++)
+        if (strcmp(s_dev_ign[i], ip) == 0) return true;
+    return false;
+}
+
+static void dev_ignore(const char* ip) {
+    if (!ip || !ip[0] || dev_ignored(ip) || s_dev_ign_n >= LMS_MAX_PEERS) return;
+    util_utf8_copy(s_dev_ign[s_dev_ign_n++], 46, ip);
+}
+
+static lms_peer_info_t* peer_by_ip(lms_peer_info_t* rows, int n, const char* ip) {
+    for (int i = 0; i < n; i++)
+        if (strcmp(rows[i].ip, ip) == 0) return &rows[i];
+    return NULL;
 }
 
 static void upd_state_text(const lms_peer_info_t* p, WCHAR* out, int cch) {
@@ -3522,8 +3981,49 @@ static int upd_find_row(const char* ip) {
     return -1;
 }
 
+/* 执行方式与目标提示：把"这一下会打到谁"写在按钮旁边；
+   选「选中」又一台没勾时，四个动作直接置灰，而不是点完才弹框。 */
+static void upd_scope_sync(void) {
+    if (!s_pageUpd) return;
+
+    bool all = upd_scope_all();
+    int rows = s_updList ? ListView_GetItemCount(s_updList) : 0;
+    int sel  = s_updList ? (int)ListView_GetSelectedCount(s_updList) : 0;
+
+    int online = 0;
+    for (int i = 0; i < s_dev_n; i++) if (s_dev[i].online) online++;
+
+    bool att = lms_teacher_attend_active();
+
+    if (s_updScopeHint) {
+        WCHAR w[192];
+        if (all) {
+            if (rows > 0) _snwprintf(w, 192, L"作用于全部 %d 台（在线 %d 台）", rows, online);
+            else          wcscpy(w, L"列表里还没有机器");
+        } else if (sel > 0) {
+            _snwprintf(w, 192, L"作用于已勾选的 %d 台", sel);
+        } else {
+            wcscpy(w, L"未勾选机器：勾选后按钮可用，或切到「全部」");
+        }
+        w[191] = L'\0';
+        if (att && wcslen(w) + 10 < 192) wcscat(w, L" · 签到中重启禁用");
+
+        WCHAR cur[192] = L"";
+        GetWindowTextW(s_updScopeHint, cur, 192);
+        if (wcscmp(cur, w) != 0) SetWindowTextW(s_updScopeHint, w);
+    }
+
+    bool can = all ? (rows > 0) : (sel > 0);
+    HWND b;
+    if ((b = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_START)))  EnableWindow(b, can);
+    if ((b = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_APPLY)))  EnableWindow(b, can);
+    if ((b = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_DEL)))    EnableWindow(b, can);
+    /* 签到中不允许重启：按钮直接置灰，避免老师点了才被告知 */
+    if ((b = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_REBOOT))) EnableWindow(b, can && !att);
+}
+
 /* 每秒刷一次。做增量更新而不是清空重建——重建会丢掉选中项，
-   老师就没法点「下发到选中」了。 */
+   老师就没法对勾选的机器批量操作了。 */
 static void upd_fill(void) {
     if (!s_updList) return;
 
@@ -3531,65 +4031,154 @@ static void upd_fill(void) {
     int n = lms_teacher_snapshot(rows, LMS_MAX_PEERS);
     if (n < 0) n = 0;
 
+    /* 1. 这一轮谁在线：先全清，再按快照置位；第一次见到的机器登记进设备表。
+          设备表是列表的唯一来源，掉线不删行。 */
+    for (int i = 0; i < s_dev_n; i++) s_dev[i].online = false;
+
+    bool dirty = false;
     for (int i = 0; i < n; i++) {
         lms_peer_info_t* r = &rows[i];
-        int idx = upd_find_row(r->ip);
-        if (idx < 0) {
-            WCHAR w[128] = L"";
-            LVITEMW it;
-            ZeroMemory(&it, sizeof(it));
-            it.mask = LVIF_TEXT;
-            it.iItem = ListView_GetItemCount(s_updList);
-            u2w(r->host[0] ? r->host : "-", w, 128);
-            it.pszText = w;
-            idx = ListView_InsertItem(s_updList, &it);
-            u2w(r->ip, w, 128);
-            ListView_SetItemText(s_updList, idx, 1, w);
-        }
+        if (!r->ip[0] || !r->online) continue;
 
+        int di = dev_find(r->ip);
+        if (di < 0) {
+            if (dev_ignored(r->ip)) continue;   /* 老师刚删掉、机器还没下线 */
+            di = dev_add(r->ip, r->host, r->cls, r->name);
+            if (di < 0) continue;
+            s_dev[di].online = true;
+            dirty = true;
+            LOG_INFO("devices: new %s (%s)", r->ip, r->host);
+            continue;
+        }
+        s_dev[di].online = true;
+
+        /* 机器名/班级/姓名以在线时上报的为准（改名、换班） */
+        if (strcmp(s_dev[di].host, r->host) != 0 && r->host[0]) {
+            util_utf8_copy(s_dev[di].host, sizeof(s_dev[di].host), r->host);
+            dirty = true;
+        }
+        if (strcmp(s_dev[di].cls, r->cls) != 0) {
+            util_utf8_copy(s_dev[di].cls, sizeof(s_dev[di].cls), r->cls);
+            dirty = true;
+        }
+        if (strcmp(s_dev[di].name, r->name) != 0) {
+            util_utf8_copy(s_dev[di].name, sizeof(s_dev[di].name), r->name);
+            dirty = true;
+        }
+    }
+
+    /* 已经下线的机器不再需要忽略标记：下次上线要能正常登记回来 */
+    for (int k = 0; k < s_dev_ign_n; ) {
+        bool still = false;
+        for (int i = 0; i < n; i++)
+            if (rows[i].online && strcmp(rows[i].ip, s_dev_ign[k]) == 0) {
+                still = true;
+                break;
+            }
+        if (!still) util_utf8_copy(s_dev_ign[k], 46, s_dev_ign[--s_dev_ign_n]);
+        else k++;
+    }
+
+    if (dirty) dev_save();
+
+    /* 2. 列表跟设备表对齐：缺的补行，多的删掉（只可能是老师删了设备） */
+    for (int i = 0; i < s_dev_n; i++) {
+        if (upd_find_row(s_dev[i].ip) >= 0) continue;
+
+        WCHAR w[128] = L"";
+        u2w(s_dev[i].host[0] ? s_dev[i].host : "-", w, 128);
+        LVITEMW it;
+        ZeroMemory(&it, sizeof(it));
+        it.mask = LVIF_TEXT;
+        it.iItem = ListView_GetItemCount(s_updList);
+        it.pszText = w;
+        int idx = ListView_InsertItem(s_updList, &it);
+        u2w(s_dev[i].ip, w, 128);
+        ListView_SetItemText(s_updList, idx, 1, w);
+    }
+
+    for (int i = ListView_GetItemCount(s_updList) - 1; i >= 0; i--) {
+        char aip[64] = "";
+        lv_text(s_updList, i, 1, aip, sizeof(aip));
+        if (dev_find(aip) < 0) ListView_DeleteItem(s_updList, i);
+    }
+
+    /* 3. 逐行填内容；在线状态另存一份到 s_updRowOn，供 list_customdraw
+          画灰行用（行号与列表一致，每轮重写）。 */
+    int online = 0, total = ListView_GetItemCount(s_updList);
+    for (int i = 0; i < total; i++) {
+        char ip[64] = "";
+        lv_text(s_updList, i, 1, ip, sizeof(ip));
+
+        int di = dev_find(ip);
+        bool on = (di >= 0) ? s_dev[di].online : false;
+        if (on) online++;
+        if (i < LMS_MAX_PEERS) s_updRowOn[i] = on;
+
+        lms_peer_info_t* r = peer_by_ip(rows, n, ip);
+
+        WCHAR w[128] = L"";
+        u2w((di >= 0 && s_dev[di].host[0]) ? s_dev[di].host : "-", w, 128);
+        ListView_SetItemText(s_updList, i, 0, w);
+
+        const char* cls = (r && r->cls[0]) ? r->cls : (di >= 0 ? s_dev[di].cls : "");
+        const char* name = (r && r->name[0]) ? r->name : (di >= 0 ? s_dev[di].name : "");
         WCHAR wcls[32] = L"", wname[32] = L"", who[80] = L"";
-        u2w(r->cls, wcls, 32);
-        u2w(r->name, wname, 32);
+        u2w(cls, wcls, 32);
+        u2w(name, wname, 32);
         if (wcls[0] || wname[0])
             _snwprintf(who, 80, L"%ls / %ls", wcls[0] ? wcls : L"-",
                        wname[0] ? wname : L"-");
         else
             wcscpy(who, L"-");
         who[79] = L'\0';
-        ListView_SetItemText(s_updList, idx, 2, who);
+        ListView_SetItemText(s_updList, i, 2, who);
 
-        WCHAR w[128] = L"";
-        u2w(r->build[0] ? r->build : "-", w, 128);
-        ListView_SetItemText(s_updList, idx, 3, w);
-        u2w(r->arch[0] ? r->arch : "-", w, 128);
-        ListView_SetItemText(s_updList, idx, 4, w);
+        if (r) {
+            u2w(r->build[0] ? r->build : "-", w, 128);
+            ListView_SetItemText(s_updList, i, 3, w);
+            u2w(r->arch[0] ? r->arch : "-", w, 128);
+            ListView_SetItemText(s_updList, i, 4, w);
 
-        upd_state_text(r, w, 128);
-        ListView_SetItemText(s_updList, idx, 5, w);
-    }
+            upd_state_text(r, w, 128);
+            ListView_SetItemText(s_updList, i, 5, w);
 
-    /* 掉线的行删掉：只保留快照里还在的机器 */
-    for (int i = ListView_GetItemCount(s_updList) - 1; i >= 0; i--) {
-        WCHAR cur[64] = L"";
-        ListView_GetItemText(s_updList, i, 1, cur, 64);
-        char aip[64] = "";
-        w2u(cur, aip, sizeof(aip));
-        bool found = false;
-        for (int k = 0; k < n; k++)
-            if (strcmp(rows[k].ip, aip) == 0) { found = true; break; }
-        if (!found) ListView_DeleteItem(s_updList, i);
+            /* 重启列：没参与过重启的显示 —，其余直接用状态文案 */
+            WCHAR wr[128] = L"—";
+            if (r->reboot_state != LMS_RB_IDLE && r->reboot_info[0])
+                u2w(r->reboot_info, wr, 128);
+            ListView_SetItemText(s_updList, i, 6, wr);
+        } else {
+            /* 本次运行里没连上过（从设备表读出来的老记录）：没有运行态可显示 */
+            ListView_SetItemText(s_updList, i, 3, L"—");
+            ListView_SetItemText(s_updList, i, 4, L"—");
+            ListView_SetItemText(s_updList, i, 5, L"离线");
+            ListView_SetItemText(s_updList, i, 6, L"—");
+        }
     }
 
     if (s_updStat) {
         int q = 0, rdy = 0, done = 0, fail = 0, skip = 0;
+        int rp = 0, rd = 0, rf = 0, rs = 0;
         lms_teacher_update_stats(&q, &rdy, &done, &fail, &skip);
-        WCHAR st[256];
-        _snwprintf(st, 256,
-                   L"传输中 %d · 待生效 %d · 已生效 %d · 失败 %d · 跳过 %d",
-                   q, rdy, done, fail, skip);
-        st[255] = L'\0';
+        lms_teacher_reboot_stats(&rp, &rd, &rf, &rs);
+
+        WCHAR st[384];
+        _snwprintf(st, 384,
+                   L"在线 %d 台 · 离线 %d 台 · 传输中 %d · 待生效 %d · 已生效 %d · 失败 %d · 跳过 %d",
+                   online, total - online, q, rdy, done, fail, skip);
+        st[383] = L'\0';
+        /* 没有重启动作时不占地方，有才追加；先算长度，别把状态行写炸 */
+        if (rp || rd || rf) {
+            WCHAR rb[128];
+            _snwprintf(rb, 128, L" · 重启中 %d · 已重启 %d · 失败 %d", rp, rd, rf);
+            rb[127] = L'\0';
+            if (wcslen(st) + wcslen(rb) < 384) wcscat(st, rb);
+        }
         SetWindowTextW(s_updStat, st);
     }
+
+    upd_scope_sync();
 
     if (s_updPkgInfo) {
         WCHAR pk[256] = L"";
@@ -3607,6 +4196,14 @@ static void upd_fill(void) {
         if (!pk[0]) wcscpy(pk, L"未选择安装包");
         SetWindowTextW(s_updPkgInfo, pk);
     }
+}
+
+/* 点列头排序后调一次：行号顺序变了，s_updRowOn 要重算，
+   所以排完立刻重填一遍（不清空、不改变顺序之外的任何东西）。 */
+static void upd_sort_apply(void) {
+    if (s_updSortCol < 0) return;
+    detail_sort(s_updList, s_updSortCol, s_updAsc);
+    upd_fill();
 }
 
 static void upd_pick_pkg(void) {
@@ -3682,12 +4279,18 @@ static void upd_start(bool all) {
     int n = 0;
     const char* ipp[LMS_MAX_PEERS];
 
+    /* all 时不会读 ipp，但传进去的是栈数组——先置空，免得以后有人
+       在 lms_teacher_update_start 里加了读 ips 的分支踩到未初始化指针。 */
+    for (int i = 0; i < LMS_MAX_PEERS; i++) ipp[i] = NULL;
+
     if (!all) {
         n = upd_collect(ips, LMS_MAX_PEERS);
         if (n <= 0) {
-            if (MessageBoxW(s_hwnd, L"没有选中机器。要对所有在线机器下发吗？", L"下发更新",
-                            MB_YESNO | MB_ICONQUESTION) != IDYES) return;
-            all = true;
+            MessageBoxW(s_hwnd,
+                L"执行方式是「选中」，但列表里还没勾选机器。\n\n"
+                L"先勾选要下发的机器，或把执行方式切到「全部」。",
+                L"没有目标", MB_ICONINFORMATION);
+            return;
         }
     }
     for (int i = 0; i < n; i++) ipp[i] = ips[i];
@@ -3729,11 +4332,11 @@ static void upd_apply(bool all) {
     if (!all) {
         n = upd_collect(ips, LMS_MAX_PEERS);
         if (n <= 0) {
-            if (MessageBoxW(s_hwnd,
-                    L"没有选中机器。要让所有「待生效」的机器立即生效吗？\n\n"
-                    L"学生端会短暂重启。", L"确认生效",
-                    MB_YESNO | MB_ICONQUESTION) != IDYES) return;
-            all = true;
+            MessageBoxW(s_hwnd,
+                L"执行方式是「选中」，但列表里还没勾选机器。\n\n"
+                L"先勾选要生效的机器，或把执行方式切到「全部」。",
+                L"没有目标", MB_ICONINFORMATION);
+            return;
         }
     }
     for (int i = 0; i < n; i++) ipp[i] = ips[i];
@@ -3745,6 +4348,257 @@ static void upd_apply(bool all) {
         return;
     }
     upd_fill();
+}
+
+/* ------------------------------------------------------------------ */
+/* 重启                                                                */
+/* ------------------------------------------------------------------ */
+
+static void reboot_blocked_msg(void) {
+    MessageBoxW(s_hwnd,
+        L"签到进行中，不能重启学生电脑。\n\n"
+        L"重启会把学生正在操作的界面打断，签到也会中断。请先结束本次签到。",
+        L"无法重启", MB_ICONINFORMATION);
+}
+
+/* 把目标机器名/列进确认框，最多 8 台：让老师点「是」之前看清打的是谁 */
+static void reboot_targets_text(const lms_peer_info_t* rows, int cnt,
+                                const char** ipp, int n, bool all,
+                                WCHAR* out, int cch) {
+    out[0] = L'\0';
+    int shown = 0;
+    for (int i = 0; i < cnt && shown < 8; i++) {
+        if (!rows[i].online) continue;
+        if (!all) {
+            bool hit = false;
+            for (int k = 0; k < n; k++)
+                if (ipp[k] && strcmp(rows[i].ip, ipp[k]) == 0) { hit = true; break; }
+            if (!hit) continue;
+        }
+        WCHAR wh[64] = L"", wi[64] = L"", one[176];
+        u2w(rows[i].host[0] ? rows[i].host : "-", wh, 64);
+        u2w(rows[i].ip, wi, 64);
+        _snwprintf(one, 176, L"%ls（%ls）\n", wh, wi);
+        one[175] = L'\0';
+        wcsncat(out, one, (size_t)cch - wcslen(out) - 1);
+        shown++;
+    }
+}
+
+static void reboot_send(const char** ipp, int n, bool all) {
+    /* 双击入口可能绕过按钮置灰（按钮每刷新一次才更新一次状态），这里再拦一道 */
+    if (lms_teacher_attend_active()) { reboot_blocked_msg(); return; }
+
+    lms_peer_info_t rows[LMS_MAX_PEERS];
+    int cnt = lms_teacher_snapshot(rows, LMS_MAX_PEERS);
+
+    int total = 0;
+    for (int i = 0; i < cnt; i++) {
+        if (!rows[i].online) continue;
+        if (!all) {
+            bool hit = false;
+            for (int k = 0; k < n; k++)
+                if (ipp[k] && strcmp(rows[i].ip, ipp[k]) == 0) { hit = true; break; }
+            if (!hit) continue;
+        }
+        total++;
+    }
+
+    if (total <= 0) {
+        MessageBoxW(s_hwnd, L"选中的机器都不在线。", L"无法重启", MB_ICONINFORMATION);
+        return;
+    }
+
+    WCHAR list[8 * 176 + 4];
+    reboot_targets_text(rows, cnt, ipp, n, all, list, 8 * 176 + 4);
+
+    WCHAR q[1600];
+    _snwprintf(q, 1600,
+        L"重启 %d 台电脑？\n\n%ls%s\n"
+        L"整台电脑会立即重启：未保存的作业、打开的文档都会丢失，\n"
+        L"重启后要重新登录，学生端才会重新连上。\n"
+        L"客户端低于 1.0.8 的机器会被静默跳过。",
+        total, list, total > 8 ? L"…\n" : L"");
+    q[1599] = L'\0';
+
+    /* 默认焦点放「否」：这个动作不可撤回，而且会丢数据 */
+    if (MessageBoxW(s_hwnd, q, L"确认重启电脑",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        return;
+
+    int r = lms_teacher_reboot(ipp, n, all);
+    if (r == -2) { reboot_blocked_msg(); return; }
+    if (r <= 0) {
+        MessageBoxW(s_hwnd,
+            L"没有可重启的机器。\n\n"
+            L"客户端低于 1.0.8 的机器会被静默跳过，需要先通过「批量更新」升级一轮。",
+            L"未下发", MB_ICONINFORMATION);
+        return;
+    }
+    upd_fill();
+}
+
+static void upd_reboot(bool all) {
+    char ips[LMS_MAX_PEERS][46];
+    int n = 0;
+    const char* ipp[LMS_MAX_PEERS];
+
+    if (!all) {
+        n = upd_collect(ips, LMS_MAX_PEERS);
+        if (n <= 0) {
+            MessageBoxW(s_hwnd,
+                L"执行方式是「选中」，但列表里还没勾选机器。\n\n"
+                L"先勾选要重启的机器，或把执行方式切到「全部」。",
+                L"没有目标", MB_ICONINFORMATION);
+            return;
+        }
+    }
+    for (int i = 0; i < n; i++) ipp[i] = ips[i];
+
+    reboot_send(ipp, n, all);
+}
+
+/* 上课管理列表：右键单台重启。老师盯着某台机器时不必切到批量管理页。 */
+static void reboot_one(void) {
+    int item = ListView_GetNextItem(s_list, -1, LVNI_SELECTED);
+    if (item < 0) {
+        MessageBoxW(s_hwnd, L"请先在列表里选中一台机器。", L"提示", MB_ICONINFORMATION);
+        return;
+    }
+    char ip[64] = "";
+    list_text(item, 2, ip, sizeof(ip));
+    if (!ip[0]) return;
+
+    const char* ipp[1] = { ip };
+    reboot_send(ipp, 1, false);
+}
+
+static void reboot_menu(void) {
+    if (!s_list) return;
+
+    POINT pt;
+    GetCursorPos(&pt);
+    POINT cpt = pt;
+    ScreenToClient(s_list, &cpt);
+
+    LVHITTESTINFO hit;
+    ZeroMemory(&hit, sizeof(hit));
+    hit.pt = cpt;
+    int item = ListView_HitTest(s_list, &hit);
+    if (item < 0 || !(hit.flags & LVHT_ONITEM)) return;
+
+    /* 右键点未选中的行：先把它选中，和资源管理器一致 */
+    if (ListView_GetItemState(s_list, item, LVIS_SELECTED) != LVIS_SELECTED) {
+        ListView_SetItemState(s_list, -1, 0, LVIS_SELECTED);
+        ListView_SetItemState(s_list, item, LVIS_SELECTED, LVIS_SELECTED);
+    }
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, 1, L"重启此电脑");
+    SetForegroundWindow(s_hwnd);
+
+    int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                  pt.x, pt.y, 0, s_hwnd, NULL);
+    DestroyMenu(menu);
+
+    if (cmd == 1) reboot_one();
+}
+
+/* 删除设备记录：列表和 devices.tsv 一起删。all 时清空整张表。
+   还在线的机器先记进忽略表，否则下一秒 upd_fill 又把它自动加回来；
+   它断线重连后重新登记——删的是记录，不是把机器踢下线。 */
+static void dev_delete(bool all) {
+    int total = ListView_GetItemCount(s_updList);
+    if (total <= 0) return;
+
+    if (all) {
+        WCHAR q[480];
+        _snwprintf(q, 480,
+            L"执行方式是「全部」：将删除列表里全部 %d 台机器的记录。\n\n"
+            L"记录删掉后，在线的机器本次运行不再显示，要等它们断开重连才会重新登记。\n"
+            L"只清本地列表，不改学生机上的任何东西。\n\n确定继续？", total);
+        q[479] = L'\0';
+        if (MessageBoxW(s_hwnd, q, L"删除全部记录",
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+            return;
+    }
+
+    int removed = 0, online = 0;
+
+    for (int i = ListView_GetItemCount(s_updList) - 1; i >= 0; i--) {
+        if (!all && ListView_GetItemState(s_updList, i, LVIS_SELECTED) != LVIS_SELECTED)
+            continue;
+
+        char ip[64] = "";
+        lv_text(s_updList, i, 1, ip, sizeof(ip));
+        int di = dev_find(ip);
+        if (di >= 0) {
+            if (s_dev[di].online) { dev_ignore(ip); online++; }
+            dev_remove_at(di);
+        }
+        ListView_DeleteItem(s_updList, i);
+        removed++;
+    }
+    if (!removed) return;
+
+    dev_save();
+    upd_fill();
+
+    if (online > 0) {
+        WCHAR q[320];
+        _snwprintf(q, 320,
+            L"已删除 %d 台。\n\n其中 %d 台当前还在线：本次运行不再显示，"
+            L"它们断开重连后会重新登记。", removed, online);
+        q[319] = L'\0';
+        MessageBoxW(s_hwnd, q, L"已删除", MB_ICONINFORMATION);
+    }
+}
+
+/* 批量管理列表右键：下发 / 生效 / 重启 / 删除，动作都作用在当前选中上 */
+static void upd_menu(void) {
+    if (!s_updList) return;
+
+    POINT pt;
+    GetCursorPos(&pt);
+    POINT cpt = pt;
+    ScreenToClient(s_updList, &cpt);
+
+    LVHITTESTINFO hit;
+    ZeroMemory(&hit, sizeof(hit));
+    hit.pt = cpt;
+    int item = ListView_HitTest(s_updList, &hit);
+    if (item < 0 || !(hit.flags & LVHT_ONITEM)) return;
+
+    /* 右键点未选中的行：先把它选中，和资源管理器一致 */
+    if (ListView_GetItemState(s_updList, item, LVIS_SELECTED) != LVIS_SELECTED) {
+        ListView_SetItemState(s_updList, -1, 0, LVIS_SELECTED);
+        ListView_SetItemState(s_updList, item, LVIS_SELECTED, LVIS_SELECTED);
+    }
+
+    UINT dis = ListView_GetSelectedCount(s_updList) ? 0 : MF_GRAYED;
+    UINT disReboot = (dis == 0 && !lms_teacher_attend_active()) ? 0 : MF_GRAYED;
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING | dis, 1, L"下发更新到选中");
+    AppendMenuW(menu, MF_STRING | dis, 2, L"生效");
+    AppendMenuW(menu, MF_STRING | disReboot, 3, L"重启电脑");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING | dis, 4, L"从列表删除");
+
+    SetForegroundWindow(s_hwnd);
+    int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                  pt.x, pt.y, 0, s_hwnd, NULL);
+    DestroyMenu(menu);
+
+    switch (cmd) {
+    case 1: upd_start(false); break;
+    case 2: upd_apply(false); break;
+    case 3: upd_reboot(false); break;
+    case 4: dev_delete(false); break;
+    default: break;
+    }
 }
 
 static void build_all(HWND hwnd) {
@@ -3791,17 +4645,54 @@ static LRESULT CALLBACK TeachProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         layout_pages(hwnd);
         layout_att();
         layout_stu();
+        layout_upd();
         layout_sys();
         return 0;
 
     case WM_NOTIFY: {
         LPNMHDR nh = (LPNMHDR)lp;
         if (nh->code == NM_CUSTOMDRAW) {
-            if (is_main_list(nh->hwndFrom)) return list_customdraw(lp);
+            if (is_main_list(nh->hwndFrom) || nh->hwndFrom == s_updList)
+                return list_customdraw(lp);
             if (is_main_header(nh->hwndFrom)) return header_customdraw(lp);
+        }
+        /* 点列头排序：同一列再点切升降序，换列从升序开始 */
+        if (nh->code == HDN_ITEMCLICK) {
+            LPNMHEADER hd = (LPNMHEADER)lp;
+            if (hd->hdr.hwndFrom == ListView_GetHeader(s_list)) {
+                if (s_attSortCol == (int)hd->iItem) s_attAsc = !s_attAsc;
+                else { s_attSortCol = (int)hd->iItem; s_attAsc = 1; }
+                detail_sort(s_list, s_attSortCol, s_attAsc);
+                InvalidateRect(hd->hdr.hwndFrom, NULL, TRUE);
+                return 0;
+            }
+            if (hd->hdr.hwndFrom == ListView_GetHeader(s_updList)) {
+                if (s_updSortCol == (int)hd->iItem) s_updAsc = !s_updAsc;
+                else { s_updSortCol = (int)hd->iItem; s_updAsc = 1; }
+                upd_sort_apply();
+                InvalidateRect(hd->hdr.hwndFrom, NULL, TRUE);
+                return 0;
+            }
         }
         if (nh->idFrom == IDC_LMS_STU_LIST && nh->code == NM_DBLCLK) {
             stu_edit_selected();
+            return 0;
+        }
+        /* 单台重启入口：上课管理列表右键。必须走 NM_RCLICK 而不是
+           WM_CONTEXTMENU——列表控件自己会吞掉后者。 */
+        if (nh->idFrom == IDC_LMS_LIST && nh->code == NM_RCLICK) {
+            reboot_menu();
+            return 0;
+        }
+        /* 批量管理列表右键：下发 / 生效 / 重启 / 删除，动作都作用在当前选中上 */
+        if (nh->idFrom == IDC_LMS_UPD_LIST && nh->code == NM_RCLICK) {
+            upd_menu();
+            return 0;
+        }
+        /* 勾选变化立刻反映到执行方式提示与按钮可用状态，不等下一次刷新 */
+        if (nh->idFrom == IDC_LMS_UPD_LIST && nh->code == LVN_ITEMCHANGED) {
+            LPNMLISTVIEW nv = (LPNMLISTVIEW)lp;
+            if (nv->uChanged & LVIF_STATE) upd_scope_sync();
             return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -3839,6 +4730,24 @@ static LRESULT CALLBACK TeachProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             update_view_button();
             return 0;
         }
+        /* 常驻消息不需要学生确认：把那个勾选禁用掉，避免老师以为勾了会生效 */
+        if ((LOWORD(wp) == IDC_LMS_MSG_ONCE || LOWORD(wp) == IDC_LMS_MSG_PIN) &&
+            HIWORD(wp) == BN_CLICKED) {
+            bool sticky = (LOWORD(wp) == IDC_LMS_MSG_PIN);
+            HWND ack = ctl_of(s_hwnd, IDC_LMS_MSG_ACK);
+            if (ack) {
+                EnableWindow(ack, !sticky);
+                SendMessageW(ack, BM_SETCHECK, sticky ? BST_UNCHECKED : BST_CHECKED, 0);
+                InvalidateRect(ack, NULL, TRUE);
+            }
+            return 0;
+        }
+        /* 执行方式改了：目标提示和四个按钮的可用状态立刻跟着变 */
+        if ((LOWORD(wp) == IDC_LMS_UPD_SCOPE_ALL ||
+             LOWORD(wp) == IDC_LMS_UPD_SCOPE_SEL) && HIWORD(wp) == BN_CLICKED) {
+            upd_scope_sync();
+            return 0;
+        }
         switch (LOWORD(wp)) {
         case IDC_LMS_BTN_ROSTER:   roster_import(); return 0;
         case IDC_LMS_BTN_PASTE:    roster_paste(); return 0;
@@ -3853,6 +4762,20 @@ static LRESULT CALLBACK TeachProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 L"将把本机设为时间源并下发给全部在线学生。\n首次可能需要管理员权限，是否继续？",
                 L"一键时间源", MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
             CloseHandle(CreateThread(NULL, 0, timesrc_thread, NULL, 0, NULL));
+            return 0;
+        }
+        case IDC_LMS_BTN_NTPSRV: {
+            if (InterlockedCompareExchange(&s_ntpBusy, 1, 0) != 0) return 0;
+            if (MessageBoxW(hwnd,
+                L"将把本机设为 NTP 时间服务器（UDP 123），并放行防火墙。\n"
+                L"首次可能需要管理员权限，是否继续？",
+                L"开通时钟服务", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+                InterlockedExchange(&s_ntpBusy, 0);
+                return 0;
+            }
+            HWND b = ctl_of(hwnd, IDC_LMS_BTN_NTPSRV);
+            if (b) { SetWindowTextW(b, L"开通中…"); EnableWindow(b, FALSE); }
+            CloseHandle(CreateThread(NULL, 0, ntp_srv_thread, NULL, 0, NULL));
             return 0;
         }
         case IDC_LMS_BTN_LOCALCFG: local_dialog_open(); return 0;
@@ -3877,12 +4800,43 @@ static LRESULT CALLBACK TeachProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case IDC_LMS_BTN_EXPORT: attend_export(); return 0;
         case IDC_LMS_BTN_UPD_PICK:  upd_pick_pkg(); return 0;
-        case IDC_LMS_BTN_UPD_START: upd_start(false); return 0;
-        case IDC_LMS_BTN_UPD_APPLY: upd_apply(false); return 0;
+        case IDC_LMS_BTN_UPD_START:  upd_start(upd_scope_all()); return 0;
+        case IDC_LMS_BTN_UPD_APPLY:  upd_apply(upd_scope_all()); return 0;
+        case IDC_LMS_BTN_UPD_REBOOT: upd_reboot(upd_scope_all()); return 0;
+        case IDC_LMS_BTN_UPD_DEL:    dev_delete(upd_scope_all()); return 0;
         default: break;
         }
         return 0;
 
+    case WM_LMS_NTPSRV_DONE: {
+        InterlockedExchange(&s_ntpBusy, 0);
+        HWND b = ctl_of(hwnd, IDC_LMS_BTN_NTPSRV);
+        if (b) {
+            SetWindowTextW(b, L"开通时钟服务");
+            EnableWindow(b, TRUE);
+            InvalidateRect(b, NULL, TRUE);
+        }
+
+        if (wp) {
+            MessageBoxW(hwnd,
+                L"本机时钟服务已开通。\n\n"
+                L"已放行防火墙 UDP 123，学生机可以直接把本机 IP 当时间源。\n"
+                L"只想让本机作为时间源、不下发配置的话，点这一下就够了。",
+                L"开通成功", MB_ICONINFORMATION);
+        } else {
+            DWORD err = (DWORD)lp;
+            WCHAR w[320];
+            _snwprintf(w, 320,
+                L"开通失败（错误码 %lu）。\n\n"
+                L"常见原因：拒绝了管理员授权，或 W32Time 服务被系统策略禁用。",
+                (unsigned long)err);
+            w[319] = L'\0';
+            MessageBoxW(hwnd, w, L"开通失败", MB_ICONWARNING);
+        }
+
+        refresh_ntp_desc();
+        return 0;
+    }
     case WM_LMS_TIMESRC_DONE: {
         int sent = (int)lp;
         bool ok = wp != 0;

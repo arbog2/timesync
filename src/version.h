@@ -10,7 +10,7 @@
 
 #define APP_VER_MAJOR  1
 #define APP_VER_MINOR  0
-#define APP_VER_PATCH  5
+#define APP_VER_PATCH  13
 #define APP_VER_BUILD  0
 
 /* 给 rc 用的四段整数（FILEVERSION 语法要求逗号分隔） */
@@ -18,6 +18,6 @@
 
 /* 给人看 / 给协议用的字符串。改上面四个数字时这里要一起改——
    rc 的预处理器做不了数字转字符串，只能手动同步。 */
-#define APP_VER_STR    "1.0.5.0"
+#define APP_VER_STR    "1.0.13.0"
 
 #endif /* VERSION_H */

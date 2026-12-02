@@ -23,6 +23,9 @@
 #define WM_LMS_CFG_APPLIED   (WM_APP + 111)
 /* 学生端要重启以应用更新：由 UI 线程走正常退出流程，网络线程不能直接销毁窗口 */
 #define WM_LMS_UPDATE_APPLY  (WM_APP + 112)
+/* 教师端要求重启学生端：同样由 UI 线程执行（spawn 新实例后退出），
+   网络线程不能直接 DestroyWindow。wParam 是错峰秒数。 */
+#define WM_LMS_REBOOT        (WM_APP + 113)
 
 /* 学生端 → 教师端 */
 #define LMS_T_HELLO          "HELLO"
@@ -38,6 +41,9 @@
 #define LMS_T_HELLO_ERR      "HELLO_ERR"
 #define LMS_T_PING           "PING"
 #define LMS_T_MSG            "MSG"
+/* 常驻消息：不阻断、不需要学生确认，右下角置顶显示，直到教师端撤回。
+   单独一个类型：老学生端不认识就直接丢弃，不会误当成一次消息弹确认框。 */
+#define LMS_T_MSG_PIN        "MSG_PIN"
 #define LMS_T_MSG_CLEAR      "MSG_CLEAR"
 #define LMS_T_CFG_SET        "CFG_SET"
 #define LMS_T_GUARD_SET      "GUARD_SET"
@@ -45,6 +51,13 @@
 #define LMS_T_CHECKIN_RESULT "CHECKIN_RESULT"
 #define LMS_T_CHECKIN_STOP   "CHECKIN_STOP"
 #define LMS_T_KICK           "KICK"
+/* 批量重启整机（Windows 重启，不是重启客户端进程）。
+   学生端先回 REBOOT_OS_ACK，再按 delay 错峰调用 InitiateSystemShutdownEx 重启；
+   签到进行中学生端拒绝执行，回 ok=0。
+   单独一个类型而不是复用 REBOOT：老客户端不认识它就不会误把"重启电脑"
+   执行成"重启自己"。 */
+#define LMS_T_REBOOT_OS      "REBOOT_OS"
+#define LMS_T_REBOOT_OS_ACK  "REBOOT_OS_ACK"
 
 /* ---- 批量更新 ----
    传输走同一条控制连接，不新开端口：链路上已经有 token 鉴权和在线状态，
@@ -72,6 +85,16 @@
 #define LMS_UPD_FAILED       6   /* 传输或校验失败 */
 #define LMS_UPD_SKIPPED      7   /* 架构不符 / 已是最新 / 版本更高 / 客户端过旧 */
 
+/* 单台机器的重启状态（教师端 peer.reboot_state）
+   判成功的依据是重连后 HELLO 里的 boot（进程启动时刻）变了，
+   只看"断线又上线"会把网络抖动当成重启成功。 */
+#define LMS_RB_IDLE          0   /* 没有重启任务 */
+#define LMS_RB_SENT          1   /* 已下发，等学生回执 */
+#define LMS_RB_ACKED         2   /* 学生已确认，等它退线再回来 */
+#define LMS_RB_DONE          3   /* 重连且 boot 变了，确实重启过 */
+#define LMS_RB_FAILED        4   /* 没回执 / 没回来 / 学生端拒绝 */
+#define LMS_RB_SKIPPED       5   /* 没有 rebootos 能力位（<1.0.8），静默跳过 */
+
 /* 签到状态（教师端 peer.checkin 与学生端导出共用） */
 #define LMS_CK_NONE          0   /* 未签到 */
 #define LMS_CK_DONE          1   /* 已签到 */
@@ -98,10 +121,12 @@
    update 同理：没声明的学生端不参与批量更新（第一版必须手工装一次）。 */
 #define LMS_CAP_RECALL       "msgrecall"
 #define LMS_CAP_UPDATE       "update"
+#define LMS_CAP_REBOOT_OS    "rebootos"   /* 能执行整机重启（1.0.8 起） */
 
 typedef enum {
     LMS_UI_MSG = 1,
     LMS_UI_MSG_CLEAR,
+    LMS_UI_MSG_PIN,
     LMS_UI_CHECKIN_START,
     LMS_UI_CHECKIN_RESULT,
     LMS_UI_CHECKIN_STOP,

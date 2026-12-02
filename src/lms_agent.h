@@ -40,6 +40,16 @@ void lms_agent_ack_result(const char* type, bool ok, const char* err);
 /* 当前签到状态（重连时教师端会重发，这里只用于日志/去重） */
 bool lms_agent_in_checkin(void);
 
+/* 读回上次没签完的签到（重启恢复用）。仍在有效期内返回 true，
+   remain_sec 给出剩余秒数；过期或不存在返回 false，并顺手删掉过期文件。
+   UI 线程用它决定要不要把锁屏卡片重新摆出来。 */
+bool lms_agent_checkin_state(char* cls, int ccap, char* name, int ncap,
+                             char* sid, int scap, int* remain_sec);
+
+/* 整机重启没执行成功时由 UI 线程回报（无权限、系统拒绝）。
+   教师端据此立刻标"重启失败"，不用等超时。 */
+void lms_agent_reboot_failed(const char* reason);
+
 #ifdef __cplusplus
 }
 #endif

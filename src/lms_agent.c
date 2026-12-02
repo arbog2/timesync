@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include "lms_agent.h"
 #include "lms_net.h"
@@ -55,6 +56,7 @@ static struct {
     char        ckSid[32];
     char        ckName[32];
     char        ckCls[32];
+    time_t      ckDeadline;        /* 签到绝对截止时刻，重启后按它算剩余时间 */
 } a;
 
 static char s_payload[LMS_MAX_FRAME + 1];
@@ -213,8 +215,120 @@ void lms_agent_checkin_req(void) {
     LOG_INFO("lms: checkin requested (sid=%s cls=%s)", a.ckSid, a.ckCls);
 }
 
+/* 本进程的启动时刻（unix 秒）。
+   不能用 time(NULL) - GetTickCount64()：那是"系统开机时刻"，同一台机器上
+   进程重启多少次都不变，教师端永远判不出"重启完成"。
+   取 GetProcessTimes 的创建时间，顺便不受改系统时钟影响（本程序正好会改）。 */
+static long long self_boot_time(void) {
+    FILETIME ct, et, kt, ut;
+    if (!GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut)) return 0;
+
+    ULARGE_INTEGER u;
+    u.LowPart = ct.dwLowDateTime;
+    u.HighPart = ct.dwHighDateTime;
+    /* FILETIME 是 1601-01-01 起的 100ns 计数 */
+    return (long long)(u.QuadPart / 10000000ULL) - 11644473600LL;
+}
+
+/* 系统本次开机时刻（unix 秒）。判"整机重启"用：
+   进程重启只改 self_boot_time，整机重启两个都会变，教师端要求两者都变。 */
+static long long self_sys_boot_time(void) {
+    return (long long)time(NULL) - (long long)(GetTickCount64() / 1000);
+}
+
 bool lms_agent_in_checkin(void) { return a.inCheckin; }
 bool lms_agent_connected(void) { return a.connected; }
+
+/* ------------------------------------------------------------------ */
+/* 签到状态落盘                                                        */
+/* ------------------------------------------------------------------ */
+
+/* 签到中重启（更新生效、进程崩溃、老师强制重启被拒但仍有别的路径）
+   不能让锁屏卡片凭空消失——学生重启一次就逃掉签到，这个功能就形同虚设。
+   只存"还没签完"的那一次：签到成功或老师结束时删掉文件。
+   存绝对截止时刻，重启后按它算剩余秒数，不能重新计时。 */
+static void checkin_state_path(char* out, int cap) {
+    char prog[MAX_PATH] = "";
+    if (GetEnvironmentVariableA("ProgramData", prog, sizeof(prog)) && prog[0])
+        _snprintf(out, cap, "%s\\LANTimeSync\\checkin.state", prog);
+    else
+        _snprintf(out, cap, "checkin.state");
+    out[cap - 1] = '\0';
+}
+
+static void checkin_save(void) {
+    char path[MAX_PATH];
+    checkin_state_path(path, sizeof(path));
+
+    FILE* f = fopen(path, "w");
+    if (!f) {
+        LOG_WARN("lms: cannot write checkin state %s", path);
+        return;
+    }
+    fprintf(f, "sid=%.31s\n", a.ckSid);
+    fprintf(f, "name=%.31s\n", a.ckName);
+    fprintf(f, "cls=%.31s\n", a.ckCls);
+    fprintf(f, "deadline=%lld\n", (long long)a.ckDeadline);
+    fclose(f);
+}
+
+static void checkin_clear(void) {
+    char path[MAX_PATH];
+    checkin_state_path(path, sizeof(path));
+    DeleteFileA(path);
+}
+
+bool lms_agent_checkin_state(char* cls, int ccap, char* name, int ncap,
+                             char* sid, int scap, int* remain_sec) {
+    char path[MAX_PATH];
+    checkin_state_path(path, sizeof(path));
+
+    FILE* f = fopen(path, "r");
+    if (!f) return false;
+
+    char lsid[32] = "", lname[32] = "", lcls[32] = "";
+    long long deadline = 0;
+    char line[256];
+
+    while (fgets(line, sizeof(line), f)) {
+        char* nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (strncmp(line, "sid=", 4) == 0)
+            strncpy(lsid, line + 4, sizeof(lsid) - 1);
+        else if (strncmp(line, "name=", 5) == 0)
+            strncpy(lname, line + 5, sizeof(lname) - 1);
+        else if (strncmp(line, "cls=", 4) == 0)
+            strncpy(lcls, line + 4, sizeof(lcls) - 1);
+        else if (strncmp(line, "deadline=", 9) == 0)
+            deadline = _strtoi64(line + 9, NULL, 10);
+    }
+    fclose(f);
+
+    /* 过期就删：留着它只会在下次启动时弹一张早就无效的锁屏卡片 */
+    long long now = (long long)time(NULL);
+    if (!lsid[0] || deadline <= now + 5) {
+        DeleteFileA(path);
+        return false;
+    }
+
+    if (cls && ccap > 0)  { strncpy(cls, lcls, ccap - 1);   cls[ccap - 1] = '\0'; }
+    if (name && ncap > 0) { strncpy(name, lname, ncap - 1); name[ncap - 1] = '\0'; }
+    if (sid && scap > 0)  { strncpy(sid, lsid, scap - 1);   sid[scap - 1] = '\0'; }
+    if (remain_sec) *remain_sec = (int)(deadline - now);
+    return true;
+}
+
+/* UI 线程调关机 API 失败时补一个失败回执：教师端立刻能标"重启失败"，
+   不用干等 5 分钟超时。 */
+void lms_agent_reboot_failed(const char* reason) {
+    lms_msg_t m;
+    lms_msg_init(&m, LMS_T_REBOOT_OS_ACK);
+    lms_msg_add_int(&m, "ok", 0);
+    lms_msg_add(&m, "reason", reason && reason[0] ? reason : "重启失败");
+    send_msg(&m);
+    lms_msg_free(&m);
+    LOG_WARN("lms: os reboot failed: %s", reason && reason[0] ? reason : "-");
+}
 
 /* 只置标志，不在这里关 socket。
    连接线程此刻可能正阻塞在 select/recv 里用着这个句柄；从 UI 线程把它关掉，
@@ -778,6 +892,19 @@ static void dispatch(const char* payload) {
         if (!PostMessage(a.hwnd, WM_LMS_NOTIFY, 0, (LPARAM)m)) free(m);
         return;
     }
+    if (strcmp(type, LMS_T_MSG_PIN) == 0) {
+        /* 常驻消息：不确认、不阻断，只摆一张置顶卡片，撤回时走 MSG_CLEAR。
+           不做去重——教师端在重连后会把当前常驻消息补发一次，重建卡片是正常的。 */
+        lms_ui_msg_t* m = (lms_ui_msg_t*)calloc(1, sizeof(*m));
+        if (!m) return;
+        m->kind = LMS_UI_MSG_PIN;
+        m->id = (unsigned int)lms_msg_get_int(payload, "id", 0);
+        m->session = (unsigned int)lms_msg_get_int(payload, "s", 0);
+        lms_msg_get(payload, "title", m->title, sizeof(m->title));
+        lms_msg_get(payload, "body", m->body, sizeof(m->body));
+        if (!PostMessage(a.hwnd, WM_LMS_NOTIFY, 0, (LPARAM)m)) free(m);
+        return;
+    }
     if (strcmp(type, LMS_T_MSG_CLEAR) == 0) {
         post_simple(LMS_UI_MSG_CLEAR, payload);
         return;
@@ -803,6 +930,8 @@ static void dispatch(const char* payload) {
         strncpy(a.ckName, m->name, sizeof(a.ckName) - 1);
         strncpy(a.ckCls, m->cls, sizeof(a.ckCls) - 1);
         a.inCheckin = true;
+        a.ckDeadline = time(NULL) + (m->deadline_sec > 0 ? m->deadline_sec : 1200);
+        checkin_save();
 
         LOG_INFO("lms: checkin start %s %s (%s)", m->cls, m->name, m->sid);
         if (!PostMessage(a.hwnd, WM_LMS_NOTIFY, 0, (LPARAM)m)) free(m);
@@ -814,12 +943,13 @@ static void dispatch(const char* payload) {
         m->kind = LMS_UI_CHECKIN_RESULT;
         m->ok = lms_msg_get_int(payload, "ok", 0);
         lms_msg_get(payload, "msg", m->body, sizeof(m->body));
-        if (m->ok) a.inCheckin = false;
+        if (m->ok) { a.inCheckin = false; checkin_clear(); }
         if (!PostMessage(a.hwnd, WM_LMS_NOTIFY, 0, (LPARAM)m)) free(m);
         return;
     }
     if (strcmp(type, LMS_T_CHECKIN_STOP) == 0) {
         a.inCheckin = false;
+        checkin_clear();
         post_simple(LMS_UI_CHECKIN_STOP, payload);
         return;
     }
@@ -835,6 +965,30 @@ static void dispatch(const char* payload) {
     if (strcmp(type, LMS_T_KICK) == 0) {
         disconnect("kicked");
         a.nextRetry = GetTickCount() + 15000;
+        return;
+    }
+    if (strcmp(type, LMS_T_REBOOT_OS) == 0) {
+        /* 先回执再重启：教师端要能区分"没收到"和"收到了但没重启"。
+           回执在本线程立即发（send_payload 直接写 socket），不受关机影响。 */
+        int delay = lms_msg_get_int(payload, "delay", 0);
+        if (delay < 0) delay = 0;
+        if (delay > 10) delay = 10;
+
+        bool refuse = a.inCheckin;
+        lms_msg_t r;
+        lms_msg_init(&r, LMS_T_REBOOT_OS_ACK);
+        lms_msg_add_int(&r, "ok", refuse ? 0 : 1);
+        if (refuse) lms_msg_add(&r, "reason", "签到中，拒绝重启");
+        send_msg(&r);
+        lms_msg_free(&r);
+
+        if (refuse) {
+            LOG_WARN("lms: os reboot refused (checkin in progress)");
+            return;
+        }
+        LOG_INFO("lms: os reboot requested by teacher (delay %ds)", delay);
+        /* 网络线程不能调关机 API：交给 UI 线程，失败时它再回一个 ok=0 */
+        if (a.hwnd) PostMessage(a.hwnd, WM_LMS_REBOOT, (WPARAM)delay, 0);
         return;
     }
 
@@ -905,7 +1059,12 @@ static bool try_connect(void) {
     lms_msg_add(&m, "build", selfBuild[0] ? selfBuild : "0.0.0.0");
     lms_msg_add(&m, "arch", util_arch());
     /* 能力声明：教师端据此判断能否保证撤回生效（老学生端不发这个字段） */
-    lms_msg_add(&m, "cap", LMS_CAP_RECALL "," LMS_CAP_UPDATE);
+    lms_msg_add(&m, "cap", LMS_CAP_RECALL "," LMS_CAP_UPDATE "," LMS_CAP_REBOOT_OS);
+    /* 进程启动时刻 + 本次开机时刻（unix 秒）：教师端判"整机重启完成"用。
+       只看"断线又上线"会把网络抖动当成重启成功；只看进程启动时刻，
+       客户端崩溃被看门狗拉回来也会被当成重启。两个都变才算真重启。 */
+    lms_msg_add_int(&m, "boot", self_boot_time());
+    lms_msg_add_int(&m, "sysboot", self_sys_boot_time());
     lms_msg_add_int(&m, "offset", (long long)a.st->last_offset_ms);
     lms_msg_add_int(&m, "synced", (long long)a.st->last_sync_sec);
     /* 已处理过的消息键，教师端重连后据此避免重复推送。
@@ -1005,6 +1164,27 @@ void lms_agent_start(HWND hwnd, config_t* cfg, task_state_t* state,
     a.recentN = 0;
     a.inCheckin = false;
     a.ckSid[0] = a.ckName[0] = a.ckCls[0] = '\0';
+    a.ckDeadline = 0;
+
+    /* 签到中重启：把上次没签完的状态接回来。UI 侧 lms_ui_init 也会读同一个
+       文件把锁屏卡片恢复出来——这里只负责让 agent 恢复可回应的状态。 */
+    {
+        char rcls[32] = "", rname[32] = "", rsid[32] = "";
+        int remain = 0;
+        if (lms_agent_checkin_state(rcls, sizeof(rcls), rname, sizeof(rname),
+                                    rsid, sizeof(rsid), &remain)) {
+            a.inCheckin = true;
+            strncpy(a.ckSid, rsid, sizeof(a.ckSid) - 1);
+            a.ckSid[sizeof(a.ckSid) - 1] = '\0';
+            strncpy(a.ckName, rname, sizeof(a.ckName) - 1);
+            a.ckName[sizeof(a.ckName) - 1] = '\0';
+            strncpy(a.ckCls, rcls, sizeof(a.ckCls) - 1);
+            a.ckCls[sizeof(a.ckCls) - 1] = '\0';
+            a.ckDeadline = time(NULL) + remain;
+            LOG_INFO("lms: checkin state restored (%s %s, %d s left)",
+                     rcls, rname, remain);
+        }
+    }
     InterlockedExchange(&a.dropConn, 0);
     memset(a.recent, 0, sizeof(a.recent));
     a.cfgPath[0] = '\0';

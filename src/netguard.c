@@ -10,6 +10,10 @@
  *    机型上重启后又回到禁用，所以紧接着再打一次 DICS_FLAG_CONFIGSPECIFIC。
  *  - 策略键写了 NC_EnableAdminProhibits=1。不加这一条，NC_Lan* 的禁止只对
  *    标准用户生效，管理员登录照样能改——机房里装机器的人往往就是管理员。
+ *  - HKLM\SOFTWARE\Policies 是 WOW64 重定向键：32 位进程写进去落在
+ *    WOW6432Node，64 位的 ncpa.cpl 读另一份。x86 包装在 64 位系统上时，
+ *    只写自己那一侧 → 闸门对面板不可见 → 管理员账号下整套禁止被整个跳过，
+ *    而界面还显示"已锁住"。机器级两个视图都要写、都要读。
  *  - 自己写的策略带 LANTimeSyncOwner 标记。卸载/关闭时只删带标记的值，
  *    绝不整键删除：域 GPO 或安全基线也往这个键写同样的值，删掉它等于
  *    毁掉别人的策略（而且下个 90 分钟 GPO 刷新又回来，谁都说不清是谁干的）。
@@ -60,7 +64,8 @@
      NC_LanProperties         右键"属性"
      NC_LanChangeProperties   属性页里的可改项
      NC_AddRemoveComponents   属性里增删客户端/服务/协议
-     NC_TcpIpAdvanced         TCP/IP 高级设置
+     NC_AllowAdvancedTCPIPConfig  TCP/IP 高级设置（老资料里写作 NC_TcpIpAdvanced，
+                             这个值名在 ADMX 里根本不存在，写了也没人读）
      NC_RenameLanConnection   重命名
      NC_PersonalFirewallConfig 个人防火墙配置
      NC_ShowSharedAccessUI    共享访问 UI */
@@ -69,12 +74,17 @@ static const WCHAR* const kDenyValues[] = {
     L"NC_LanProperties",
     L"NC_LanChangeProperties",
     L"NC_AddRemoveComponents",
-    L"NC_TcpIpAdvanced",
+    L"NC_AllowAdvancedTCPIPConfig",
     L"NC_RenameLanConnection",
     L"NC_PersonalFirewallConfig",
     L"NC_ShowSharedAccessUI",
 };
 #define NG_DENY_COUNT (sizeof(kDenyValues) / sizeof(kDenyValues[0]))
+
+/* 老版本写过、但 ADMX 里根本不存在的值名。只参与"撤"、不参与"是否在位"：
+   当年写它的人以为能锁 TCP/IP 高级设置，其实没人读，删掉纯属打扫。 */
+static const WCHAR* const kLegacyValues[] = { L"NC_TcpIpAdvanced" };
+#define NG_LEGACY_COUNT (sizeof(kLegacyValues) / sizeof(kLegacyValues[0]))
 
 /* Win10/11"设置"里的网络页。SettingsPageVisibility 是用户级策略，
    所以按 hive 逐个写（见 spv_apply_hive）。 */
@@ -163,10 +173,36 @@ static bool ng_run_netsh(const WCHAR* args) {
 
 /* ---------------- 策略层 ---------------- */
 
+/* HKLM\SOFTWARE\Policies 是 WOW64 重定向的键（和 HKCU\Software\Classes 一样按视图分家）：
+   32 位进程写 HKLM\SOFTWARE\Policies\... 实际落在 WOW6432Node 下，64 位的
+   ncpa.cpl 读的是另一份。于是出现最难查的那种现场——界面显示"已锁住
+   （机器 + 当前用户）"，面板里右键照样能禁用：机器级那份写进了 32 位视图，
+   而 NC_EnableAdminProhibits 读不到就意味着管理员账号下整套禁止被整个跳过
+   （微软在策略说明里写死了这条：闸门不生效时对管理员无效）。
+   Win7 机房最容易踩：装的是 x86 包，系统是 64 位。
+   所以机器级策略两个视图都写、也两个视图都读。 */
+static REGSAM ng_hklm_view(bool view32) {
+    if (!util_is_wow64()) return 0;   /* 32 位系统只有一份，不需要也不认这些标志 */
+    return view32 ? KEY_WOW64_32KEY : KEY_WOW64_64KEY;
+}
+
+/* 按视图删键：RegDeleteKeyW 只删"本进程那一侧"，另一侧会留下一个没有值的空键。
+   RegDeleteKeyExW 自 Vista 起才有，动态取地址，取不到就退回普通版。 */
+typedef LONG (WINAPI *NgRegDeleteKeyExW)(HKEY, LPCWSTR, REGSAM, DWORD);
+static void pol_delete_key_viewed(HKEY root, const WCHAR* sub, REGSAM view) {
+    if (view) {
+        HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+        NgRegDeleteKeyExW fn = adv
+            ? (NgRegDeleteKeyExW)(void*)GetProcAddress(adv, "RegDeleteKeyExW") : NULL;
+        if (fn) { fn(root, sub, view, 0); return; }
+    }
+    RegDeleteKeyW(root, sub);
+}
+
 /* 策略值在某个 hive 里是否齐全（8 个禁止值 = 0 且管理员闸门 = 1）。 */
-static bool pol_hive_present(HKEY root, const WCHAR* sub) {
+static bool pol_hive_present_view(HKEY root, const WCHAR* sub, REGSAM view) {
     HKEY k = NULL;
-    if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+    if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE | view, &k) != ERROR_SUCCESS)
         return false;
     bool ok = true;
     for (size_t i = 0; i < NG_DENY_COUNT && ok; i++) {
@@ -185,15 +221,29 @@ static bool pol_hive_present(HKEY root, const WCHAR* sub) {
     return ok;
 }
 
-static bool pol_hive_owned(HKEY root, const WCHAR* sub) {
+static bool pol_hive_owned_view(HKEY root, const WCHAR* sub, REGSAM view) {
     HKEY k = NULL;
-    if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+    if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE | view, &k) != ERROR_SUCCESS)
         return false;
     WCHAR buf[128] = L"";
     DWORD sz = sizeof buf, type = 0;
     LONG rc = RegQueryValueExW(k, NG_POL_MARK, NULL, &type, (LPBYTE)buf, &sz);
     RegCloseKey(k);
     return rc == ERROR_SUCCESS && type == REG_SZ && buf[0] != L'\0';
+}
+
+/* 机器级：两个视图任一份齐全都算在位（升级前用 32 位包写过的机器，
+   只在 WOW6432Node 里有一份，不能因此判成"未生效"）。 */
+static bool pol_hive_present(HKEY root, const WCHAR* sub) {
+    if (root != HKEY_LOCAL_MACHINE) return pol_hive_present_view(root, sub, 0);
+    if (pol_hive_present_view(root, sub, ng_hklm_view(false))) return true;
+    return util_is_wow64() && pol_hive_present_view(root, sub, ng_hklm_view(true));
+}
+
+static bool pol_hive_owned(HKEY root, const WCHAR* sub) {
+    if (root != HKEY_LOCAL_MACHINE) return pol_hive_owned_view(root, sub, 0);
+    if (pol_hive_owned_view(root, sub, ng_hklm_view(false))) return true;
+    return util_is_wow64() && pol_hive_owned_view(root, sub, ng_hklm_view(true));
 }
 
 bool netguard_policy_present(void) {
@@ -299,14 +349,22 @@ static void spv_apply_all(bool remove) {
    HKCU\Software\Policies\Microsoft\Windows\Network Connections。
    只写 HKLM 时，非域机器上的 ncpa.cpl 根本不看那份，表现就是
    "日志说写成功了，但面板照旧能禁用网卡"。
+   view 只在机器级用得上（见 ng_hklm_view），用户 hive 传 0。
 
    覆盖判断：只有"我们自己留过记号"，或者"值本来不存在/已经等于要写的值"
    才写；别人（域 GPO、装机脚本）下发的不同取值保持原样并记 warn。 */
-static int pol_apply_hive(HKEY root, const WCHAR* sub, bool remove) {
+static int pol_apply_hive_view(HKEY root, const WCHAR* sub, bool remove, REGSAM view) {
     HKEY k = NULL;
     DWORD disp = 0;
-    LONG rc = RegCreateKeyExW(root, sub, 0, NULL, 0, KEY_SET_VALUE | KEY_QUERY_VALUE,
-                              NULL, &k, &disp);
+    LONG rc;
+    if (remove) {
+        /* 撤的时候只开不建：镜像视图本来就没有这个键，RegCreateKey 会凭空
+           造一个空键出来，后来排查的人看到会以为这里被写过。 */
+        rc = RegOpenKeyExW(root, sub, 0, KEY_SET_VALUE | KEY_QUERY_VALUE | view, &k);
+    } else {
+        rc = RegCreateKeyExW(root, sub, 0, NULL, 0, KEY_SET_VALUE | KEY_QUERY_VALUE | view,
+                             NULL, &k, &disp);
+    }
     if (rc != ERROR_SUCCESS) {
         if (remove) return 0;              /* 撤的时候键不存在是正常情况 */
         SetLastError((DWORD)rc);
@@ -333,9 +391,11 @@ static int pol_apply_hive(HKEY root, const WCHAR* sub, bool remove) {
             else if (d != ERROR_FILE_NOT_FOUND) ret = -1;
         }
         if (RegDeleteValueW(k, L"NC_EnableAdminProhibits") == ERROR_SUCCESS) ret = 1;
+        for (size_t i = 0; i < NG_LEGACY_COUNT; i++)
+            RegDeleteValueW(k, kLegacyValues[i]);
         RegDeleteValueW(k, NG_POL_MARK);
         RegCloseKey(k);
-        RegDeleteKeyW(root, sub);          /* 非空会失败，正合意 */
+        pol_delete_key_viewed(root, sub, view);   /* 非空会失败，正合意 */
         return ret;
     }
 
@@ -375,14 +435,37 @@ static int pol_apply_hive(HKEY root, const WCHAR* sub, bool remove) {
     return ret;
 }
 
+/* 用户 hive 用的简化入口：视图只有一份，不需要 view 参数。 */
+static int pol_apply_hive(HKEY root, const WCHAR* sub, bool remove) {
+    return pol_apply_hive_view(root, sub, remove, 0);
+}
+
+/* 机器级策略：两个 WOW64 视图都写（删也一样）。
+   只写自己那一边，另一边就看不见——x86 包在 64 位系统上写 HKLM，
+   64 位的 ncpa.cpl 读不到，管理员闸门等于没设。
+   返回值沿用 pol_apply_hive 的约定：1=有改动 0=没动 -1=出错。 */
+static int pol_apply_machine(bool remove) {
+    int best = 0;
+    int r = pol_apply_hive_view(HKEY_LOCAL_MACHINE, NG_POL_KEY, remove, ng_hklm_view(false));
+    if (r > 0) best = 1;
+    else if (r < 0) { best = -1; SetLastError(GetLastError()); }
+    if (util_is_wow64()) {
+        int r2 = pol_apply_hive_view(HKEY_LOCAL_MACHINE, NG_POL_KEY, remove, ng_hklm_view(true));
+        if (r2 > 0) best = 1;
+        else if (r2 < 0 && best == 0) best = -1;
+    }
+    return best;
+}
+
 bool netguard_policy_apply(bool block_ui, bool hide_settings) {
     if (!block_ui) return true;
 
     /* HKLM 那份留着有两个用处：Machine 级的几条（个人防火墙、共享访问、网桥/NLA）
-       确实读这里；另外它是"这台机器装了本程序"的标记，便于排查。 */
+       确实读这里；另外它是"这台机器装了本程序"的标记，便于排查。
+       注意 Policies 键按 WOW64 视图分家，必须两边都写（见 ng_hklm_view）。 */
     int changed = 0, errors = 0;
     LONG rc = ERROR_SUCCESS;
-    int r = pol_apply_hive(HKEY_LOCAL_MACHINE, NG_POL_KEY, false);
+    int r = pol_apply_machine(false);
     if (r > 0) changed++; else if (r < 0) { errors++; rc = (LONG)GetLastError(); }
 
     /* 真正让"启用/禁用"变灰的是用户级那份。 */
@@ -419,7 +502,7 @@ bool netguard_policy_remove(void) {
     spv_apply_all(true);
 
     int changed = 0, errors = 0;
-    int r = pol_apply_hive(HKEY_LOCAL_MACHINE, NG_POL_KEY, true);
+    int r = pol_apply_machine(true);
     if (r > 0) changed++; else if (r < 0) errors++;
 
     int uChanged = 0, uErrors = 0;
@@ -454,6 +537,8 @@ static bool ng_is_pseudo_adapter(const WCHAR* n) {
 
 /* 枚举 Net 类设备，统计（可选：修复）处于"被禁用"状态的物理网卡。
    返回处于禁用态的数量；*fixed 返回本次拉回的数量。 */
+static bool s_wow64Warned = false;
+
 static int ng_scan_disabled(bool act, int* fixed, char* last, size_t lastCap) {
     GUID guids[4];
     DWORD ng = 0;
@@ -495,19 +580,46 @@ static int ng_scan_disabled(bool act, int* fixed, char* last, size_t lastCap) {
                                               (PBYTE)name, sizeof name, NULL);
         if (!name[0]) sw_printf(name, 128, L"[devinst %lu]", (unsigned long)dd.DevInst);
 
-        if (haveChars) {
-            if (!(chars & NCF_PHYSICAL)) continue;
-            if (chars & NCF_VIRTUAL) continue;
-        } else if (ng_is_pseudo_adapter(name)) {
+        /* Win7 的 NDIS5/6 老驱动经常把 SPDRP_CHARACTERISTICS 写成 0：
+           既不标 NCF_PHYSICAL 也不标 NCF_VIRTUAL。原来"没有 PHYSICAL 就跳过"
+           会把真网卡全漏掉——表现就是"被禁用 0 张、禁用网卡拦不住"，
+           而 Win10 驱动普遍置了 PHYSICAL，所以那边正常。
+           改成：只有明确标了 VIRTUAL（且没同时标 PHYSICAL）才跳过，
+           其余一律交给名字表兜底（WAN Miniport / Teredo 那些）。 */
+        if (haveChars && (chars & NCF_VIRTUAL) && !(chars & NCF_PHYSICAL)) {
+            LOG_DEBUG("netguard: skip virtual adapter %ls (chars=0x%lx)", name, chars);
             continue;
         }
+        if (ng_is_pseudo_adapter(name)) continue;
 
         disabled++;
         if (!name[0]) sw_printf(name, 128, L"[devinst %lu]", (unsigned long)dd.DevInst);
 
         if (!act) continue;
 
-        LOG_INFO("netguard: adapter disabled, re-enabling: %ls", name);
+        /* 32 位进程在 64 位 Windows 上改不了设备状态：SetupAPI 的
+           DIF_PROPERTYCHANGE 直接返回 ERROR_IN_WOW64(0xE0000235)，因为 64 位的
+           设备安装器没法被 32 位代码在本进程里加载。这里连试都不试——试了
+           只会把真正的原因埋进"err=3758096949"这种数字里，看着像权限问题。
+           上层拿到 fixed=0 会去拉 64 位的 timesync.exe 代劳。 */
+        if (util_is_wow64()) {
+            char nm8[128];
+            w2u8(name, nm8, sizeof nm8);
+            if (last && lastCap) {
+                _snprintf(last, lastCap,
+                          "网卡被禁用（32 位程序改不了 64 位系统上的设备状态）：%s", nm8);
+                last[lastCap - 1] = '\0';
+            }
+            if (!s_wow64Warned) {
+                s_wow64Warned = true;
+                LOG_WARN("netguard: 32-bit build on 64-bit Windows cannot change device state "
+                         "(ERROR_IN_WOW64); handing the job to the 64-bit exe");
+            }
+            continue;
+        }
+
+        LOG_INFO("netguard: adapter disabled, re-enabling: %ls (chars=%s0x%lx)",
+                 name, haveChars ? "" : "n/a,", chars);
 
         SP_PROPCHANGE_PARAMS p;
         ZeroMemory(&p, sizeof p);
@@ -801,6 +913,19 @@ bool netguard_apply_now(const config_t* cfg) {
    改设备状态会被拒（DIF_PROPERTYCHANGE 返回 err=5），所以这条路必须由提权子进程
    （--netlock-fix）来走。 */
 bool netguard_fix_now(void) {
+    if (util_is_wow64()) {
+        /* 走到这里说明 --netlock-fix 是被 32 位包执行的（自己拉自己，或人手跑）。
+           读设备状态是允许的（只查不改），先看清有没有活儿；有活儿也只能说清
+           为什么干不了，别再让日志里出现 ERROR_IN_WOW64。 */
+        int dis = ng_scan_disabled(false, NULL, NULL, 0);
+        if (dis == 0) {
+            LOG_INFO("netguard: one-shot fix, 0 disabled adapter(s)");
+            return true;
+        }
+        LOG_WARN("netguard: 32-bit build cannot change device state on 64-bit Windows "
+                 "(ERROR_IN_WOW64); run the 64-bit timesync.exe instead");
+        return false;
+    }
     int fixed = 0;
     char last[192] = "";
     int dis = ng_scan_disabled(true, &fixed, last, sizeof last);
@@ -882,6 +1007,63 @@ static void stat_add(int rec, int drift, const char* last) {
    既防日志刷屏，也防用户在 UAC 弹窗上点了取消之后被反复弹。 */
 static DWORD s_lastFixSpawn = 0;
 static bool  s_pendingFix   = false;   /* 已请求提权子进程恢复，等下一轮核对结果 */
+static bool  s_noX64Helper  = false;   /* 已经为"找不到 64 位包"报过一次，别刷屏 */
+
+/* 读 PE 头判断是不是 AMD64 映像。只用 CreateFile + 两次 ReadFile，
+   不引入 imagehlp（那会给 32 位包多背一个导入项）。 */
+static bool ng_pe_is_amd64(const WCHAR* path) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+
+    bool amd64 = false;
+    DWORD got = 0;
+    IMAGE_DOS_HEADER dos;
+    if (ReadFile(f, &dos, sizeof dos, &got, NULL) && got == sizeof dos &&
+        dos.e_magic == IMAGE_DOS_SIGNATURE &&
+        SetFilePointer(f, dos.e_lfanew, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER) {
+        DWORD sig = 0;
+        IMAGE_FILE_HEADER fh;
+        if (ReadFile(f, &sig, sizeof sig, &got, NULL) && got == sizeof sig &&
+            sig == IMAGE_NT_SIGNATURE &&
+            ReadFile(f, &fh, sizeof fh, &got, NULL) && got == sizeof fh)
+            amd64 = (fh.Machine == IMAGE_FILE_MACHINE_AMD64);
+    }
+    CloseHandle(f);
+    return amd64;
+}
+
+/* 找一个能改设备状态的 64 位 timesync.exe：先同目录，再上一级
+   （x86 包常落在 bin\x86\ 里，64 位包在 bin\ 里）。 */
+static bool ng_find_x64_exe(WCHAR* out, size_t cap) {
+    WCHAR self[MAX_PATH] = L"";
+    if (!GetModuleFileNameW(NULL, self, MAX_PATH)) return false;
+
+    WCHAR dir[MAX_PATH];
+    wcsncpy(dir, self, MAX_PATH - 1);
+    dir[MAX_PATH - 1] = L'\0';
+    WCHAR* slash = wcsrchr(dir, L'\\');
+    if (!slash) return false;
+    *slash = L'\0';
+
+    static const WCHAR* const kNames[] = { L"timesync.exe", L"timesync_x64.exe" };
+    for (int level = 0; level < 2; level++) {
+        for (size_t i = 0; i < sizeof kNames / sizeof kNames[0]; i++) {
+            WCHAR cand[MAX_PATH];
+            sw_printf(cand, MAX_PATH, L"%ls\\%ls", dir, kNames[i]);
+            if (_wcsicmp(cand, self) == 0) continue;        /* 就是自己，32 位 */
+            if (ng_pe_is_amd64(cand)) {
+                wcsncpy(out, cand, cap - 1);
+                out[cap - 1] = L'\0';
+                return true;
+            }
+        }
+        slash = wcsrchr(dir, L'\\');
+        if (!slash) break;
+        *slash = L'\0';                                     /* 再往上一级 */
+    }
+    return false;
+}
 
 static void ng_spawn_elevated_fix(void) {
     DWORD now = GetTickCount();
@@ -889,7 +1071,23 @@ static void ng_spawn_elevated_fix(void) {
     s_lastFixSpawn = now;
 
     WCHAR exe[MAX_PATH] = L"";
-    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return;
+    bool helper = false;
+    if (util_is_wow64()) {
+        /* 自己改不了设备状态（ERROR_IN_WOW64），只能交给 64 位的兄弟进程。
+           机房如果只铺了 x86 包，这一步会找不到人——那就把原因说清楚，
+           别再让老师对着一串十六进制猜。 */
+        if (!ng_find_x64_exe(exe, MAX_PATH)) {
+            if (!s_noX64Helper) {
+                s_noX64Helper = true;
+                LOG_WARN("netguard: 32-bit build on 64-bit Windows cannot re-enable adapters, "
+                         "and no 64-bit timesync.exe found beside it; install the 64-bit package");
+            }
+            return;
+        }
+        helper = true;
+    } else if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) {
+        return;
+    }
 
     WCHAR params[MAX_PATH + 64] = L"";
     if (s_cfgPath[0]) {
@@ -908,7 +1106,8 @@ static void ng_spawn_elevated_fix(void) {
     sei.lpParameters = params;
     sei.nShow        = SW_HIDE;
     if (ShellExecuteExW(&sei))
-        LOG_INFO("netguard: launched elevated --netlock-fix to re-enable the adapter");
+        LOG_INFO("netguard: launched elevated --netlock-fix to re-enable the adapter%s",
+                 helper ? " (64-bit helper)" : "");
     else
         LOG_WARN("netguard: elevated fix not started (err=%lu); adapter stays disabled",
                  GetLastError());
@@ -987,8 +1186,10 @@ static DWORD WINAPI guard_thread(LPVOID p) {
             int fixed = 0;
             /* 没提权就别装模作样地去 DICS_ENABLE：DIF_PROPERTYCHANGE 必然
                返回 err=5，日志里每秒刷一条 WARN 只会把人往错方向带。检测照做，
-               改设备状态这件事交给提权子进程（见下面的 ng_spawn_elevated_fix）。 */
-            bool canAct = cfg.netlock_reenable && util_is_elevated();
+               改设备状态这件事交给提权子进程（见下面的 ng_spawn_elevated_fix）。
+               32 位包在 64 位系统上连提权也改不了（ERROR_IN_WOW64），
+               同样交给 64 位兄弟进程——所以这里一并排除。 */
+            bool canAct = cfg.netlock_reenable && util_is_elevated() && !util_is_wow64();
             /* act 与统计在同一次枚举里完成：分两遍枚举会让"刚拉回来的网卡"
                在本轮仍被算成禁用，状态栏数字要晚一秒才对。 */
             int dis = ng_scan_disabled(canAct, &fixed, lastBuf, sizeof lastBuf);
@@ -1005,10 +1206,11 @@ static DWORD WINAPI guard_thread(LPVOID p) {
                 stat_add(0, 0, lastBuf);   /* 恢复失败也有话说 */
             }
 
-            /* 检测到了却一张都没拉回来，且本进程没有管理员权限：
-               这种情况只会发生在"界面自己跑守护"的模式下（服务模式是
-               LocalSystem，直接就能改设备状态）。让提权子进程去干。 */
-            if (cfg.netlock_reenable && dis > 0 && fixed == 0 && !util_is_elevated()) {
+            /* 检测到了却一张都没拉回来：本进程没管理员权限，或者
+               是 32 位包跑在 64 位系统上（提权了也改不了设备状态）。
+               两种都让 --netlock-fix 子进程去干——后者的子进程是 64 位的。 */
+            if (cfg.netlock_reenable && dis > 0 && fixed == 0 &&
+                (!util_is_elevated() || util_is_wow64())) {
                 ng_spawn_elevated_fix();
                 s_pendingFix = true;
                 stat_add(0, 0, "检测到网卡被禁用，已请求管理员权限恢复");

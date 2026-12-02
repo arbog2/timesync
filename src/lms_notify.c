@@ -59,6 +59,14 @@ static int s_qn;
 static lms_ui_msg_t s_current;
 static bool s_hasCurrent;
 
+/* 常驻消息卡片：和一次消息各占一个窗口，互不影响。
+   一直显示到老师撤回（MSG_CLEAR），没有确认按钮、没有关闭按钮。 */
+static HWND s_pin;
+static bool s_pinActive;
+static unsigned s_pinId;
+static unsigned s_pinSession;
+static int  s_pinH = MSG_CARD_H;   /* 常驻卡片按正文长度长高，位置要让位 */
+
 static void u2w(const char* s, WCHAR* out, int cap) {
     out[0] = L'\0';
     if (!s || cap <= 0) return;
@@ -174,10 +182,12 @@ static LRESULT CALLBACK MsgCardProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetBkMode((HDC)wp, TRANSPARENT);
         return (LRESULT)s_brWhite;
     case WM_COMMAND:
-        if (LOWORD(wp) == IDC_CARD_BTN) { confirm_current(); return 0; }
+        if (hwnd == s_card && LOWORD(wp) == IDC_CARD_BTN) { confirm_current(); return 0; }
         return 0;
     case WM_TIMER:
-        if (wp == 1) { close_msg_card(); }
+        /* 只有一次消息的卡片会设这个定时器；常驻卡片复用同一个窗口类，
+           必须按句柄区分，否则误触发会把常驻卡片当成一次消息关掉。 */
+        if (hwnd == s_card && wp == 1) { close_msg_card(); }
         return 0;
     case WM_CLOSE:
         return 0;
@@ -185,7 +195,7 @@ static LRESULT CALLBACK MsgCardProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if ((wp & 0xFFF0) == SC_CLOSE) return 0;
         return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_KEYDOWN:
-        if (wp == VK_RETURN) confirm_current();
+        if (hwnd == s_card && wp == VK_RETURN) confirm_current();
         return 0;
     default:
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -204,8 +214,101 @@ static void close_msg_card(void) {
     show_next_msg();
 }
 
-static HWND create_layer(bool dim) {
-    int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+/* 一次消息卡片的纵向位置：有常驻卡片时往上让一格，别叠在一起。 */
+static int msg_card_top(void) {
+    RECT work;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    int y = work.bottom - MSG_CARD_H - 16;
+    if (s_pinActive) y -= s_pinH + 8;
+    if (y < work.top) y = work.top;
+    return y;
+}
+
+static void close_pin(void) {
+    if (s_pin) { DestroyWindow(s_pin); s_pin = NULL; }
+    s_pinActive = false;
+    s_pinId = 0;
+    s_pinSession = 0;
+}
+
+/* 常驻消息：右下角置顶，不铺遮罩、不抢焦点、不自动关闭。
+   新的一条直接替换旧的——教室里同时只该有一条常驻通知。 */
+static void show_pin(lms_ui_msg_t* m) {
+    ensure_objects();
+    close_pin();
+
+    WCHAR wt[LMS_MAX_TITLE + 8], wb[LMS_MAX_BODY + 8];
+    u2w(m->title[0] ? m->title : "教师消息", wt, (int)(sizeof(wt) / sizeof(wt[0])));
+    u2w(m->body, wb, (int)(sizeof(wb) / sizeof(wb[0])));
+
+    /* 常驻消息要一直挂着，正文不能像一次消息那样被裁掉：
+       先按可用宽度量出需要多高，再把卡片拉长（上限 400px）。 */
+    int bodyW = MSG_CARD_W - 40;
+    int bodyH = 0;
+    {
+        HDC dc = GetDC(NULL);
+        HGDIOBJ of = SelectObject(dc, s_fBody);
+        RECT rc = { 0, 0, bodyW, 0 };
+        DrawTextW(dc, wb, -1, &rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, of);
+        ReleaseDC(NULL, dc);
+        bodyH = rc.bottom - rc.top;
+    }
+    if (bodyH < 40) bodyH = 40;
+    if (bodyH > 400) bodyH = 400;
+
+    int cardH = 48 + bodyH + 44;      /* 标题区 + 正文 + 页脚 */
+    s_pinH = cardH;
+
+    s_pinActive = true;
+    s_pinId = m->id;
+    s_pinSession = m->session;
+
+    RECT work;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    int x = work.right - MSG_CARD_W - 16;
+    int y = work.bottom - cardH - 16;
+    if (x < work.left) x = work.left;
+    if (y < work.top) y = work.top;
+
+    s_pin = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                            L"LMSNotifyCard", L"", WS_POPUP,
+                            x, y, MSG_CARD_W, cardH,
+                            NULL, NULL, s_hInst, NULL);
+    if (!s_pin) { s_pinActive = false; s_pinH = MSG_CARD_H; return; }
+
+    HWND hTitle = CreateWindowExW(0, L"STATIC", wt,
+        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        20, 16, bodyW, 26, s_pin, (HMENU)(INT_PTR)IDC_CARD_TITLE, s_hInst, NULL);
+    HWND hBody = CreateWindowExW(0, L"STATIC", wb,
+        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        20, 48, bodyW, bodyH, s_pin, (HMENU)(INT_PTR)IDC_CARD_BODY, s_hInst, NULL);
+    HWND hFoot = CreateWindowExW(0, L"STATIC", L"来自教师机 · 常驻消息",
+        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        20, cardH - 36, 300, 20, s_pin, (HMENU)(INT_PTR)IDC_CARD_FOOT, s_hInst, NULL);
+
+    SendMessageW(hTitle, WM_SETFONT, (WPARAM)s_fTitle, TRUE);
+    SendMessageW(hBody, WM_SETFONT, (WPARAM)s_fBody, TRUE);
+    SendMessageW(hFoot, WM_SETFONT, (WPARAM)s_fBody, TRUE);
+
+    ShowWindow(s_pin, SW_SHOWNOACTIVATE);
+    SetWindowPos(s_pin, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+    /* 一次消息正显示着就往上一格，别被常驻卡片盖住 */
+    if (s_card) {
+        RECT rc;
+        GetWindowRect(s_card, &rc);
+        int ny = msg_card_top();
+        if (rc.top != ny)
+            SetWindowPos(s_card, HWND_TOPMOST, rc.left, ny, 0, 0,
+                         SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    LOG_INFO("lms-ui: pinned message %u/%u shown (%dx%d)",
+             m->session, m->id, MSG_CARD_W, cardH);
+}
+
+static HWND create_layer(bool dim) {    int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
@@ -236,7 +339,7 @@ static void show_message(lms_ui_msg_t* m) {
     RECT work;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     int x = work.right - MSG_CARD_W - 16;
-    int y = work.bottom - MSG_CARD_H - 16;
+    int y = msg_card_top();
     if (x < work.left) x = work.left;
 
     s_card = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -463,6 +566,27 @@ void lms_ui_init(HWND main, config_t* cfg, HINSTANCE hInst) {
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
     wc.lpszClassName = L"LMSCheckinCard";
     RegisterClassW(&wc);
+
+    /* 签到中重启：把锁屏卡片摆回来。
+       教师端在学生重连后也会补发 CHECKIN_START，但那只覆盖"还没签到"的机器；
+       本机按落盘状态先恢复一次，断网/教师端没来得及补发时也不至于能随便用机器。
+       教师端补齐后会再发一条，start_checkin 会先关掉旧卡片，不会叠两层。 */
+    {
+        char rcls[32] = "", rname[32] = "", rsid[32] = "";
+        int remain = 0;
+        if (lms_agent_checkin_state(rcls, sizeof(rcls), rname, sizeof(rname),
+                                    rsid, sizeof(rsid), &remain)) {
+            lms_ui_msg_t m;
+            ZeroMemory(&m, sizeof(m));
+            m.kind = LMS_UI_CHECKIN_START;
+            strncpy(m.cls, rcls, sizeof(m.cls) - 1);
+            strncpy(m.name, rname, sizeof(m.name) - 1);
+            strncpy(m.sid, rsid, sizeof(m.sid) - 1);
+            m.deadline_sec = remain;
+            start_checkin(&m);
+            LOG_INFO("lms-ui: checkin card restored (%d s left)", remain);
+        }
+    }
 }
 
 void lms_ui_handle(lms_ui_msg_t* m) {
@@ -474,12 +598,29 @@ void lms_ui_handle(lms_ui_msg_t* m) {
 
     switch (m->kind) {
     case LMS_UI_MSG:
+        /* 重连补发会再送一遍同一条消息。卡片还挂着（或已排队）就不能再弹，
+           否则网络抖一下学生屏上会多出一张一样的卡。 */
+        if (s_hasCurrent && m->id && m->id == s_msgId &&
+            (!m->session || m->session == s_msgSession))
+            break;
+        {
+            bool dup = false;
+            for (int i = 0; i < s_qn; i++)
+                if (s_queue[i].id == m->id && s_queue[i].session == m->session) { dup = true; break; }
+            if (dup) break;
+        }
+
         if (s_ckActive || s_hasCurrent) {
             if (s_qn < 8) s_queue[s_qn++] = *m;
             else LOG_WARN("lms-ui: message queue full, dropping");
         } else {
             show_message(m);
         }
+        break;
+
+    case LMS_UI_MSG_PIN:
+        /* 常驻消息不排队、不参与一次消息的队列：它要立刻显示 */
+        show_pin(m);
         break;
 
     case LMS_UI_MSG_CLEAR: {
@@ -493,6 +634,12 @@ void lms_ui_handle(lms_ui_msg_t* m) {
             /* 先回执再关：close_msg_card 会清掉 id/session */
             lms_agent_ack_state(id, s_msgSession, "revoked");
             close_msg_card();
+            hit = true;
+        }
+        /* 常驻卡片：老师撤回了就撤掉，同样先回执 */
+        if (s_pinActive && id && id == s_pinId && (!cs || cs == s_pinSession)) {
+            lms_agent_ack_state(id, s_pinSession, "revoked");
+            close_pin();
             hit = true;
         }
         /* 还排在队列里没显示的同一条也要撤掉：否则签完到会再弹一张
@@ -568,6 +715,7 @@ void lms_ui_handle(lms_ui_msg_t* m) {
 }
 
 void lms_ui_shutdown(void) {
+    close_pin();
     if (s_card) DestroyWindow(s_card);
     if (s_layer) DestroyWindow(s_layer);
     if (s_ckCard) DestroyWindow(s_ckCard);

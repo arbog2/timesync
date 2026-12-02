@@ -36,6 +36,9 @@ typedef struct {
     int  upd_state;        /* LMS_UPD_* */
     int  upd_pct;
     char upd_info[96];
+    /* 批量重启 */
+    int  reboot_state;     /* LMS_RB_* */
+    char reboot_info[96];
 } lms_peer_info_t;
 
 bool lms_teacher_start(HWND notify, config_t* cfg, task_state_t* state,
@@ -47,9 +50,12 @@ int  lms_teacher_snapshot(lms_peer_info_t* out, int cap);
 int  lms_teacher_online_count(void);
 DWORD lms_teacher_version(void);
 
-/* all=true 时忽略 ips；否则只发给列表里的 IP。返回实际入队人数。 */
+/* all=true 时忽略 ips；否则只发给列表里的 IP。返回实际入队人数。
+   sticky=true 发的是常驻消息：不阻断、不需要确认，学生端右下角一直显示，
+   直到教师端撤回（不受 10 分钟撤回窗口限制）。 */
 int  lms_teacher_send_msg(const char** ips, int n, bool all,
-                          const char* title, const char* body, bool need_ack);
+                          const char* title, const char* body, bool need_ack,
+                          bool sticky);
 
 /* 最近一条发送记录（给界面的撤回按钮/状态行用）。
    state 为 LMS_REC_*；counters 是各目标的实时汇总。没有记录时返回 false。 */
@@ -74,6 +80,12 @@ bool lms_teacher_last_msg(lms_msg_info_t* out);
    返回发出的撤回帧数（>=0）；-1 没有可撤回的记录；-2 已过可撤回窗口；
    -3 目标都已确认（卡片早关了，撤回没有意义）。幂等：已撤过返回 0。 */
 int  lms_teacher_recall_last(void);
+
+/* 常驻消息：还有没有一条挂在学生端（显示中/撤回中）。
+   有的话「撤回」按钮优先撤它，状态行也改显示它的状态。 */
+bool lms_teacher_pin_active(void);
+/* 撤回常驻消息。返回值同 recall_last。 */
+int  lms_teacher_recall_pin(void);
 int  lms_teacher_send_cfg(const char** ips, int n, bool all, const char* payload);
 int  lms_teacher_send_guard(const char** ips, int n, bool all, const char* payload);
 void lms_teacher_result(int* cfg_total, int* cfg_ok, int* cfg_fail,
@@ -90,6 +102,15 @@ int  lms_teacher_update_start(const char** ips, int n, bool all, bool allow_same
 int  lms_teacher_update_apply(const char** ips, int n, bool all);
 /* 汇总：排上/待生效/已生效/失败/跳过 */
 void lms_teacher_update_stats(int* total, int* ready, int* done, int* failed, int* skipped);
+
+/* 批量重启（强制重启学生端进程，不动整机）。
+   目标只算在线且声明了 reboot 能力的机器；没有该能力位的静默跳过，
+   不算失败、不弹提示（第一版必须用批量更新先升一轮客户端）。
+   签到进行中整体拒绝：返回 -2，界面据此把按钮置灰。
+   返回实际下发台数；-1 没有在线目标；-2 签到进行中。 */
+int  lms_teacher_reboot(const char** ips, int n, bool all);
+/* 汇总：下发中 / 已重启 / 失败 / 跳过 */
+void lms_teacher_reboot_stats(int* pending, int* done, int* failed, int* skipped);
 
 /* 名单 */
 bool lms_teacher_roster_load(const char* path, char* err, int errcap);

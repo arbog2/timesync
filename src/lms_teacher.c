@@ -34,6 +34,7 @@ typedef struct {
     unsigned session;
     bool     all;
     bool     need_ack;
+    bool     sticky;         /* 常驻消息：不设撤回时限，学生端一直显示 */
     DWORD    sent_at;
     char     title[LMS_MAX_TITLE];
     char     body[LMS_MAX_BODY];
@@ -63,6 +64,8 @@ typedef struct {
     char   sid[32];
     char   build[32];       /* HELLO 上报的 exe 文件版本，更新匹配用 */
     char   arch[8];         /* HELLO 上报的进程架构 x64/x86 */
+    int    boot;            /* HELLO 上报的进程启动时刻（unix 秒），判重启用 */
+    int    sysboot;         /* HELLO 上报的本次开机时刻（unix 秒），判整机重启用 */
     bool   in_roster;
     bool   checkin_sent;
 
@@ -77,6 +80,15 @@ typedef struct {
     DWORD  upd_sent_at;     /* 当前块发出时刻，超时重发用 */
     int    upd_try;         /* 当前块已重发次数 */
     char   upd_reason[64];  /* 失败/跳过原因 */
+
+    /* 批量重启整机：下发那一刻的进程启动时刻与开机时刻。
+       两个都变了才算真重启——只比进程启动时刻，客户端崩溃被看门狗
+       拉回来也会被当成重启成功；只比开机时刻，改系统时钟又会误判。 */
+    int    reboot_state;    /* LMS_RB_* */
+    int    reboot_boot;
+    int    reboot_sysboot;
+    DWORD  reboot_at;
+    char   reboot_info[96];
 
     DWORD  last_rx;
     DWORD  conn_at;
@@ -365,11 +377,19 @@ static void send_checkin_result(lms_peer_t* p, bool ok, const char* msg) {
 
 /* 定义在下面的"发送记录/撤回"一节，HELLO 补发要用 */
 static void resend_recalls_locked(lms_peer_t* p);
+/* 常驻消息的补发也走记录表 */
+static lms_msg_rec_t* rec_last_pin_locked(void);
+/* 最近一条普通消息（跳过常驻），断线补发用 */
+static lms_msg_rec_t* rec_last_normal_locked(void);
 
 /* 定义在下面的"批量更新"一节 */
 static void handle_upd_ack(lms_peer_t* p, const char* payload);
 static void handle_upd_result(lms_peer_t* p, const char* payload);
 static void upd_tick_locked(void);
+
+/* 定义在下面的"批量重启"一节 */
+static void handle_reboot_ack(lms_peer_t* p, const char* payload);
+static void reboot_tick_locked(void);
 
 static void handle_hello(lms_peer_t* p, const char* payload) {
     char token[64] = "";
@@ -395,6 +415,10 @@ static void handle_hello(lms_peer_t* p, const char* payload) {
     /* 文件版本与架构：更新包按这两项匹配。老学生端不带，留空即视为不支持更新。 */
     lms_msg_get(payload, "build", p->build, sizeof(p->build));
     lms_msg_get(payload, "arch", p->arch, sizeof(p->arch));
+    /* 进程启动时刻 + 本次开机时刻（unix 秒）。老学生端不带，按 0 处理——
+       没有它就没法区分"整机重启"和"只是断线重连/客户端被拉回"。 */
+    p->boot = lms_msg_get_int(payload, "boot", 0);
+    p->sysboot = lms_msg_get_int(payload, "sysboot", 0);
     if (!p->build[0]) util_utf8_copy(p->build, sizeof(p->build), "0.0.0.0");
     p->offset_ms = lms_msg_get_int(payload, "offset", 0);
     p->identified = true;
@@ -436,7 +460,54 @@ static void handle_hello(lms_peer_t* p, const char* payload) {
         strncpy(p->upd_target, o->upd_target, sizeof(p->upd_target) - 1);
         strncpy(p->upd_info, o->upd_info, sizeof(p->upd_info) - 1);
         strncpy(p->upd_reason, o->upd_reason, sizeof(p->upd_reason) - 1);
+        /* 重启状态同理：旧连接上"已下发/已回执"没等到判定的，要接到新连接上 */
+        p->reboot_state = o->reboot_state;
+        p->reboot_boot = o->reboot_boot;
+        p->reboot_sysboot = o->reboot_sysboot;
+        p->reboot_at = o->reboot_at;
+        strncpy(p->reboot_info, o->reboot_info, sizeof(p->reboot_info) - 1);
         peer_close(o, "superseded by new connection");
+        /* 旧槽位必须回收：只把 online 置 false 的话，名单匹配还会先命中它
+           （slot 顺序在前），一台在线机器会一直显示成"离线"，直到重启教师端。 */
+        o->used = false;
+    }
+
+    /* 同一 IP 的其他历史槽位（已掉线、机器名又对不上的）一并回收，
+       否则同样会被名单匹配先命中。 */
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* o = &t.peers[i];
+        if (o == p || !o->used || o->online) continue;
+        if (strcmp(o->ip, p->ip) != 0) continue;
+        o->used = false;
+        LOG_INFO("lms-teacher: released stale slot for %s (host=%s)",
+                 o->ip, o->host[0] ? o->host : "-");
+        t.ver++;
+    }
+
+    /* 整机重启判据：进程启动时刻和本次开机时刻都要变。
+       只变一个（客户端崩溃被拉回、系统时钟被校）都不算重启成功。 */
+    if (p->reboot_state == LMS_RB_SENT || p->reboot_state == LMS_RB_ACKED) {
+        bool proc_changed = (p->reboot_boot > 0 && p->boot > 0 &&
+                             p->boot != p->reboot_boot);
+        bool os_changed = true;
+        if (p->reboot_sysboot > 0 && p->sysboot > 0)
+            os_changed = (p->sysboot != p->reboot_sysboot);
+
+        if (proc_changed && os_changed) {
+            /* 带上确认时刻：老师能一眼看出这是刚才那次，不是上一轮的旧结果 */
+            SYSTEMTIME lt;
+            GetLocalTime(&lt);
+            char info[96];
+            _snprintf(info, sizeof(info), "已重启 %02d:%02d:%02d",
+                      (int)lt.wHour, (int)lt.wMinute, (int)lt.wSecond);
+            info[sizeof(info) - 1] = '\0';
+
+            p->reboot_state = LMS_RB_DONE;
+            util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), info);
+            LOG_INFO("reboot: %s back, proc %d->%d, sys %d->%d",
+                     p->ip, p->reboot_boot, p->boot, p->reboot_sysboot, p->sysboot);
+            t.ver++;
+        }
     }
 
     const lms_roster_row_t* row = peer_match_locked(p);
@@ -478,25 +549,66 @@ static void handle_hello(lms_peer_t* p, const char* payload) {
        已经撤回的消息又推回给这台刚重连的机器。 */
     EnterCriticalSection(&t.cs);
 
-    /* 断线期间没确认的消息补发。撤回后 msg_active 会被清掉（见
-       lms_teacher_recall_*），所以不会把已撤的消息又推回去。 */
-    if (t.msg_active) {
-        lms_msg_t m;
-        lms_msg_init(&m, LMS_T_MSG);
-        lms_msg_add_int(&m, "id", t.msg_id);
-        lms_msg_add_int(&m, "s", t.session);
-        lms_msg_add_int(&m, "need_ack", t.msg_need_ack ? 1 : 0);
-        lms_msg_add(&m, "title", t.msg_title);
-        lms_msg_add(&m, "body", t.msg_body);
-        peer_enqueue(p, m.b.p, m.b.len);
-        lms_msg_free(&m);
-        p->msg_id = t.msg_id;
-        p->msg_session = t.session;
-        p->msg_state = LMS_MS_SENT;
+    /* 断线期间没看到的消息补发：以发送记录为准。
+       比原来只看 msg_active 多两种情况：
+         · 「发给选中」的消息也能补（目标记在记录里）；
+         · 已经确认过的不再弹第二次。
+       10 分钟只是撤回时限，不影响消息本身的有效期：没撤回就一直补。 */
+    {
+        lms_msg_rec_t* r = rec_last_normal_locked();
+        if (r && (r->state == LMS_REC_LIVE || r->state == LMS_REC_EXPIRED)) {
+            bool target = r->all;
+            int tk = -1;
+            for (int k = 0; k < r->n; k++) {
+                if (strcmp(r->ip[k], p->ip) == 0) { target = true; tk = k; break; }
+            }
+
+            bool confirmed = (p->msg_id == r->id &&
+                              p->msg_session == r->session &&
+                              p->msg_state == LMS_MS_CONFIRMED);
+
+            if (target && !confirmed && !(tk >= 0 && r->ts[tk] == LMS_TS_DONE)) {
+                lms_msg_t m;
+                lms_msg_init(&m, LMS_T_MSG);
+                lms_msg_add_int(&m, "id", r->id);
+                lms_msg_add_int(&m, "s", r->session);
+                lms_msg_add_int(&m, "need_ack", r->need_ack ? 1 : 0);
+                lms_msg_add(&m, "title", r->title);
+                lms_msg_add(&m, "body", r->body);
+                peer_enqueue(p, m.b.p, m.b.len);
+                lms_msg_free(&m);
+
+                p->msg_id = r->id;
+                p->msg_session = r->session;
+                p->msg_state = LMS_MS_SENT;
+                LOG_INFO("lms-teacher: resend msg %u/%u to %s (was offline)",
+                         r->session, r->id, p->ip);
+            }
+        }
     }
+    /* 常驻消息：断线期间它一直有效，重连就补一次。
+       用记录表定位而不是 msg_active——后者只跟普通消息走。 */
+    {
+        lms_msg_rec_t* pin = rec_last_pin_locked();
+        if (pin && pin->state == LMS_REC_LIVE) {
+            bool mine = false;
+            for (int k = 0; k < pin->n; k++)
+                if (strcmp(pin->ip[k], p->ip) == 0) { mine = true; break; }
+            if (mine) {
+                lms_msg_t pm;
+                lms_msg_init(&pm, LMS_T_MSG_PIN);
+                lms_msg_add_int(&pm, "id", pin->id);
+                lms_msg_add_int(&pm, "s", pin->session);
+                lms_msg_add(&pm, "title", pin->title);
+                lms_msg_add(&pm, "body", pin->body);
+                peer_enqueue(p, pm.b.p, pm.b.len);
+                lms_msg_free(&pm);
+            }
+        }
+    }
+
     /* 断线期间有撤回没送到的：补一次 CLEAR，别让旧卡片一直挂着 */
     resend_recalls_locked(p);
-
     /* 断线期间下发的配置/守护补发 */
     if (t.cfg_all && t.cfg_len > 0 && GetTickCount() - t.cfg_at < 600000) {
         peer_enqueue(p, t.cfg_payload, t.cfg_len);
@@ -542,8 +654,27 @@ static lms_msg_rec_t* rec_last_locked(void) {
     return NULL;
 }
 
+/* 最近一条常驻消息。常驻消息可能不是"最后一条"——中间发过普通消息也算。
+   撤回常驻、断线补发都靠它定位。 */
+static lms_msg_rec_t* rec_last_pin_locked(void) {
+    for (int k = 1; k <= LMS_MSG_RECORDS; k++) {
+        int i = ((t.msg_rec_next - k) % LMS_MSG_RECORDS + LMS_MSG_RECORDS) % LMS_MSG_RECORDS;
+        if (t.msgs[i].used && t.msgs[i].sticky) return &t.msgs[i];
+    }
+    return NULL;
+}
+
+/* 最近一条普通消息（跳过常驻）。学生重连时按它补发。 */
+static lms_msg_rec_t* rec_last_normal_locked(void) {
+    for (int k = 1; k <= LMS_MSG_RECORDS; k++) {
+        int i = ((t.msg_rec_next - k) % LMS_MSG_RECORDS + LMS_MSG_RECORDS) % LMS_MSG_RECORDS;
+        if (t.msgs[i].used && !t.msgs[i].sticky) return &t.msgs[i];
+    }
+    return NULL;
+}
+
 static lms_msg_rec_t* rec_new_locked(unsigned id, bool all, bool need_ack,
-                                     const char* title, const char* body) {
+                                     bool sticky, const char* title, const char* body) {
     lms_msg_rec_t* r = &t.msgs[t.msg_rec_next % LMS_MSG_RECORDS];
     t.msg_rec_next++;
     memset(r, 0, sizeof(*r));
@@ -552,6 +683,7 @@ static lms_msg_rec_t* rec_new_locked(unsigned id, bool all, bool need_ack,
     r->session   = t.session;
     r->all       = all;
     r->need_ack  = need_ack;
+    r->sticky    = sticky;
     r->sent_at   = GetTickCount();
     r->state     = LMS_REC_LIVE;
     strncpy(r->title, title ? title : "", sizeof(r->title) - 1);
@@ -573,6 +705,8 @@ static void rec_expire_locked(void) {
     for (int i = 0; i < LMS_MSG_RECORDS; i++) {
         lms_msg_rec_t* r = &t.msgs[i];
         if (!r->used) continue;
+        /* 常驻消息不设时限：它本来就该挂到老师主动撤回为止 */
+        if (r->sticky) continue;
         if ((r->state == LMS_REC_LIVE || r->state == LMS_REC_REVOKING) &&
             now - r->sent_at > LMS_RECALL_WINDOW_MS)
             r->state = LMS_REC_EXPIRED;
@@ -794,6 +928,7 @@ static void dispatch(lms_peer_t* p, const char* payload) {
     if (strcmp(type, LMS_T_GUARD_ACK) == 0) { handle_cfg_ack(p, payload, true); return; }
     if (strcmp(type, LMS_T_UPD_ACK) == 0)    { handle_upd_ack(p, payload); return; }
     if (strcmp(type, LMS_T_UPD_RESULT) == 0) { handle_upd_result(p, payload); return; }
+    if (strcmp(type, LMS_T_REBOOT_OS_ACK) == 0) { handle_reboot_ack(p, payload); return; }
     if (strcmp(type, LMS_T_CHECKIN_REQ) == 0) { handle_checkin_req(p, payload); return; }
     if (strcmp(type, LMS_T_EVT) == 0) {
         char kind[32] = "", text[256] = "";
@@ -847,6 +982,12 @@ static lms_peer_t* peer_alloc(const char* ip, SOCKET s) {
     int oldMsgState = p->msg_state;
     unsigned oldMsgId = p->msg_id;
     int oldCfg = p->cfg_state, oldGuard = p->guard_state;
+    int oldReboot = p->reboot_state, oldRebootBoot = p->reboot_boot;
+    int oldRebootSys = p->reboot_sysboot;
+    DWORD oldRebootAt = p->reboot_at;
+    char oldRebootInfo[96];
+    strncpy(oldRebootInfo, p->reboot_info, sizeof(oldRebootInfo) - 1);
+    oldRebootInfo[sizeof(oldRebootInfo) - 1] = '\0';
     char oldCfgInfo[96], oldGuardInfo[96];
     strncpy(oldCfgInfo, p->cfg_info, sizeof(oldCfgInfo) - 1);
     strncpy(oldGuardInfo, p->guard_info, sizeof(oldGuardInfo) - 1);
@@ -877,6 +1018,13 @@ static lms_peer_t* peer_alloc(const char* ip, SOCKET s) {
     p->guard_state = sameIp ? oldGuard : 0;
     strncpy(p->cfg_info, sameIp ? oldCfgInfo : "", sizeof(p->cfg_info) - 1);
     strncpy(p->guard_info, sameIp ? oldGuardInfo : "", sizeof(p->guard_info) - 1);
+    /* 重启状态必须跟着人走：学生退线重连正好是判"重启完成"的时机，
+       状态被 memset 掉就永远判不出来。 */
+    p->reboot_state = sameIp ? oldReboot : LMS_RB_IDLE;
+    p->reboot_boot = sameIp ? oldRebootBoot : 0;
+    p->reboot_sysboot = sameIp ? oldRebootSys : 0;
+    p->reboot_at = sameIp ? oldRebootAt : 0;
+    strncpy(p->reboot_info, sameIp ? oldRebootInfo : "", sizeof(p->reboot_info) - 1);
     p->offset_ms = 0;
     t.ver++;
     return p;
@@ -1076,6 +1224,7 @@ static DWORD WINAPI teacher_thread(LPVOID param) {
         /* 撤回的重试/超时：每 200ms 一轮，3 秒没回执重发一次，两次为限 */
         recall_tick_locked();
         upd_tick_locked();
+        reboot_tick_locked();
 
         /* 签到超时自动结束，避免教师端崩了学生被永久锁住 */
         if (t.attend_active &&
@@ -1299,21 +1448,28 @@ int lms_teacher_snapshot(lms_peer_info_t* out, int cap) {
         o->upd_state = p->upd_state;
         o->upd_pct = p->upd_pct;
         strncpy(o->upd_info, p->upd_info, sizeof(o->upd_info) - 1);
+        o->reboot_state = p->reboot_state;
+        strncpy(o->reboot_info, p->reboot_info, sizeof(o->reboot_info) - 1);
     }
     LeaveCriticalSection(&t.cs);
     return n;
 }
 
 int lms_teacher_send_msg(const char** ips, int n, bool all,
-                         const char* title, const char* body, bool need_ack) {
+                         const char* title, const char* body, bool need_ack,
+                         bool sticky) {
     if (!t.th) return 0;
     int cnt = 0;
 
     EnterCriticalSection(&t.cs);
     unsigned id = ++t.msg_seq;
 
-    if (all && t.msg_active) {
-        /* 新的全班消息把旧卡片撤掉，避免学生屏上叠一堆待确认 */
+    /* 常驻消息不要确认：它就是不拦人的那种通知 */
+    if (sticky) need_ack = false;
+
+    if (all && !sticky && t.msg_active) {
+        /* 新的全班消息把旧卡片撤掉，避免学生屏上叠一堆待确认。
+           常驻消息不走这里：它不该被后来的普通消息顶掉。 */
         lms_msg_t old;
         lms_msg_init(&old, LMS_T_MSG_CLEAR);
         lms_msg_add_int(&old, "id", t.msg_id);
@@ -1325,14 +1481,16 @@ int lms_teacher_send_msg(const char** ips, int n, bool all,
     }
 
     lms_msg_t m;
-    lms_msg_init(&m, LMS_T_MSG);
+    lms_msg_init(&m, sticky ? LMS_T_MSG_PIN : LMS_T_MSG);
     lms_msg_add_int(&m, "id", id);
     lms_msg_add_int(&m, "s", t.session);
     lms_msg_add_int(&m, "need_ack", need_ack ? 1 : 0);
     lms_msg_add(&m, "title", title ? title : "");
     lms_msg_add(&m, "body", body ? body : "");
 
-    if (all) {
+    /* 常驻消息不占 msg_active：那条状态专门给"断线补发的一次消息"用，
+       HELLO 里按类型重发会把常驻消息错发成普通消息。常驻消息由记录表补发。 */
+    if (all && !sticky) {
         t.msg_active = true;
         t.msg_id = id;
         t.msg_need_ack = need_ack;
@@ -1344,16 +1502,29 @@ int lms_teacher_send_msg(const char** ips, int n, bool all,
 
     /* 先建发送记录，再逐台入队：撤回按钮靠它定位目标，
        没有目标的记录（全离线）不保留，免得按钮指向一条空记录。 */
-    lms_msg_rec_t* rec = rec_new_locked(id, all, need_ack, title, body);
+    lms_msg_rec_t* rec = rec_new_locked(id, all, need_ack, sticky, title, body);
+
+    /* 新的常驻消息顶掉旧的：学生端也是替换显示，旧记录留着只会让
+       "当前常驻"和撤回目标分不清。 */
+    if (sticky) {
+        for (int i = 0; i < LMS_MSG_RECORDS; i++) {
+            lms_msg_rec_t* o = &t.msgs[i];
+            if (o != rec && o->used && o->sticky && o->state == LMS_REC_LIVE)
+                o->state = LMS_REC_CLOSED;
+        }
+    }
 
     for (int i = 0; i < LMS_MAX_PEERS; i++) {
         lms_peer_t* p = &t.peers[i];
         if (!p->used || !p->online) continue;
         if (!all && !target_match(p, ips, n)) continue;
-        p->msg_id = id;
-        p->msg_session = t.session;
-        p->msg_state = LMS_MS_SENT;
-        p->revoke_wait = false;
+        /* 常驻消息不占 peer 的"消息确认"状态：那一列表示的是需要确认的一次消息 */
+        if (!sticky) {
+            p->msg_id = id;
+            p->msg_session = t.session;
+            p->msg_state = LMS_MS_SENT;
+            p->revoke_wait = false;
+        }
         rec_add_target(rec, p->ip);
         peer_enqueue(p, m.b.p, m.b.len);
         cnt++;
@@ -1411,18 +1582,13 @@ bool lms_teacher_last_msg(lms_msg_info_t* out) {
     return true;
 }
 
-int lms_teacher_recall_last(void) {
-    if (!t.th) return -1;
-
-    int sent = 0;
-    EnterCriticalSection(&t.cs);
-    rec_expire_locked();
-
-    lms_msg_rec_t* r = rec_last_locked();
-    if (!r) { LeaveCriticalSection(&t.cs); return -1; }
-    if (r->state == LMS_REC_REVOKED)  { LeaveCriticalSection(&t.cs); return 0; }
-    if (r->state == LMS_REC_EXPIRED)  { LeaveCriticalSection(&t.cs); return -2; }
-    if (r->state == LMS_REC_CLOSED)   { LeaveCriticalSection(&t.cs); return -3; }
+/* 撤回一条记录。调用方必须持锁，并已做过 rec_expire_locked。
+   返回发出的 CLEAR 帧数；负值是错误码（-1 没有记录 / -2 过期 / -3 已全部确认）。 */
+static int recall_record_locked(lms_msg_rec_t* r) {
+    if (!r) return -1;
+    if (r->state == LMS_REC_REVOKED) return 0;
+    if (r->state == LMS_REC_EXPIRED) return -2;
+    if (r->state == LMS_REC_CLOSED)  return -3;
 
     /* 关键：撤掉"当前广播"标记。否则断线学生在撤回之后重连，HELLO 分支
        会按 msg_active 把这条已撤的消息又补发一次。 */
@@ -1431,6 +1597,7 @@ int lms_teacher_recall_last(void) {
         t.msg_id = 0;
     }
 
+    int sent = 0;
     for (int k = 0; k < r->n; k++) {
         if (r->ts[k] != LMS_TS_WAIT) continue;
 
@@ -1465,14 +1632,43 @@ int lms_teacher_recall_last(void) {
 
     r->state = LMS_REC_REVOKING;   /* 没有 WAIT 目标时下面会直接转 REVOKED */
     rec_refresh_locked(r);
-    const unsigned rid = r->id, rsess = r->session;
-    const int rstate = r->state;
     t.ver++;
-    LeaveCriticalSection(&t.cs);
 
     LOG_INFO("lms-teacher: recall msg %u/%u -> %d student(s), state=%d",
-             rsess, rid, sent, rstate);
+             r->session, r->id, sent, r->state);
     return sent;
+}
+
+int lms_teacher_recall_last(void) {
+    if (!t.th) return -1;
+
+    EnterCriticalSection(&t.cs);
+    rec_expire_locked();
+    int rc = recall_record_locked(rec_last_locked());
+    LeaveCriticalSection(&t.cs);
+    return rc;
+}
+
+/* 当前有没有还挂在学生屏上的常驻消息。
+   只算 LIVE：撤回中/已撤回的交给"最近一条"的状态展示。 */
+bool lms_teacher_pin_active(void) {
+    if (!t.th) return false;
+
+    EnterCriticalSection(&t.cs);
+    lms_msg_rec_t* r = rec_last_pin_locked();
+    bool on = (r && r->state == LMS_REC_LIVE);
+    LeaveCriticalSection(&t.cs);
+    return on;
+}
+
+/* 撤回常驻消息：不受 10 分钟窗口限制，挂多久都能撤 */
+int lms_teacher_recall_pin(void) {
+    if (!t.th) return -1;
+
+    EnterCriticalSection(&t.cs);
+    int rc = recall_record_locked(rec_last_pin_locked());
+    LeaveCriticalSection(&t.cs);
+    return rc;
 }
 
 static int send_payload_common(const char* type, const char* payload,
@@ -1914,6 +2110,174 @@ void lms_teacher_update_stats(int* total, int* ready, int* done,
     if (done)    *done = c;
     if (failed)  *failed = d;
     if (skipped) *skipped = e;
+}
+
+/* ---- 批量重启 ---- */
+
+/* 回执超时 30 秒：正常情况学生端收到就回，留足余量是照顾卡在忙等待的机器。
+   回来超时 5 分钟：整机重启要关机、POST、进系统、拉起托盘，机房老机器
+   开机慢；重启后又没人登录的话本来就回不来，那时候要如实标失败。 */
+#define REBOOT_ACK_TIMEOUT_MS   30000
+#define REBOOT_BACK_TIMEOUT_MS  300000
+/* 结果保留 5 分钟：够老师看清这一批的结果，过后自动回到"—"，
+   免得一周后界面上还挂着"已重启"，分不清是哪一次。 */
+#define REBOOT_KEEP_MS          300000
+
+/* 错峰：按 IP 尾数散 0~5 秒。几十台同时退线重连会把教师端的单线程 accept
+   打满；把延迟放在学生端执行，比在教师端做分批状态机简单得多。 */
+static int reboot_delay_for(const char* ip) {
+    const char* dot = strrchr(ip ? ip : "", '.');
+    int last = dot ? atoi(dot + 1) : 0;
+    if (last < 0) last = 0;
+    return last % 6;
+}
+
+static void handle_reboot_ack(lms_peer_t* p, const char* payload) {
+    int ok = lms_msg_get_int(payload, "ok", 0);
+    char reason[64] = "";
+    lms_msg_get(payload, "reason", reason, sizeof(reason));
+
+    EnterCriticalSection(&t.cs);
+    if (p->reboot_state == LMS_RB_SENT || p->reboot_state == LMS_RB_ACKED) {
+        if (ok) {
+            p->reboot_state = LMS_RB_ACKED;
+            p->reboot_at = GetTickCount();
+            util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), "正在重启");
+        } else {
+            p->reboot_state = LMS_RB_FAILED;
+            p->reboot_at = GetTickCount();
+            util_utf8_copy(p->reboot_info, sizeof(p->reboot_info),
+                           reason[0] ? reason : "学生端拒绝");
+        }
+        t.ver++;
+    }
+    LeaveCriticalSection(&t.cs);
+    LOG_INFO("reboot: %s ack ok=%d %s", p->ip, ok, reason);
+}
+
+static void reboot_tick_locked(void) {
+    DWORD now = GetTickCount();
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* p = &t.peers[i];
+        if (!p->used) continue;
+
+        /* 结果过期：不主动清的话，"已重启"会一直挂着，看起来像刚成功 */
+        if (p->reboot_state == LMS_RB_DONE || p->reboot_state == LMS_RB_FAILED ||
+            p->reboot_state == LMS_RB_SKIPPED) {
+            if (p->reboot_at && now - p->reboot_at > REBOOT_KEEP_MS) {
+                p->reboot_state = LMS_RB_IDLE;
+                p->reboot_info[0] = '\0';
+                t.ver++;
+            }
+            continue;
+        }
+
+        if (p->reboot_state != LMS_RB_SENT && p->reboot_state != LMS_RB_ACKED) continue;
+
+        DWORD lim = (p->reboot_state == LMS_RB_SENT)
+                    ? REBOOT_ACK_TIMEOUT_MS : REBOOT_BACK_TIMEOUT_MS;
+        if (now - p->reboot_at <= lim) continue;
+
+        const char* why = (p->reboot_state == LMS_RB_SENT) ? "没收到确认"
+                                                           : "重启后没回来";
+        p->reboot_state = LMS_RB_FAILED;
+        util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), why);
+        t.ver++;
+        LOG_WARN("reboot: %s timeout (%s)", p->ip, why);
+    }
+}
+
+int lms_teacher_reboot(const char** ips, int n, bool all) {
+    if (!t.th) return 0;
+
+    EnterCriticalSection(&t.cs);
+
+    /* 签到进行中整体拒绝：重启会打断学生正在用的机器，签到也就废了 */
+    if (t.attend_active) { LeaveCriticalSection(&t.cs); return -2; }
+
+    /* 新一批动作开始前把上一批的"已完成/失败/跳过"清掉。
+       不清的话，这次没被选中的机器会一直挂着上次的"已重启"，
+       看起来像是这次重启成功了，实际这台机器根本没收到指令。 */
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* p = &t.peers[i];
+        if (!p->used) continue;
+        if (p->reboot_state == LMS_RB_SENT || p->reboot_state == LMS_RB_ACKED) continue;
+        p->reboot_state = LMS_RB_IDLE;
+        p->reboot_info[0] = '\0';
+    }
+
+    int cnt = 0;
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* p = &t.peers[i];
+        if (!p->used) continue;
+
+        /* all 只算在线机器；选中的目标不管在线与否都要处理，
+           离线的明确标出来，别让它留空白。 */
+        bool target = all ? p->online : target_match(p, ips, n);
+        if (!target) continue;
+
+        if (!p->online) {
+            p->reboot_state = LMS_RB_SKIPPED;
+            p->reboot_at = GetTickCount();
+            util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), "离线未执行");
+            t.ver++;
+            continue;
+        }
+
+        /* 没有 rebootos 能力位：静默跳过，不算失败、不弹提示。
+           1.0.7 及以前的客户端只会"重启自己"，不能拿来执行整机重启，
+           必须先走一遍批量更新升到 1.0.8。 */
+        if (!strstr(p->caps, LMS_CAP_REBOOT_OS)) {
+            p->reboot_state = LMS_RB_SKIPPED;
+            p->reboot_at = GetTickCount();
+            util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), "客户端过旧");
+            t.ver++;
+            continue;
+        }
+
+        lms_msg_t m;
+        lms_msg_init(&m, LMS_T_REBOOT_OS);
+        lms_msg_add_int(&m, "delay", reboot_delay_for(p->ip));
+        peer_enqueue(p, m.b.p, m.b.len);
+        lms_msg_free(&m);
+
+        p->reboot_state = LMS_RB_SENT;
+        p->reboot_boot = p->boot;
+        p->reboot_sysboot = p->sysboot;
+        p->reboot_at = GetTickCount();
+        util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), "已下发");
+        cnt++;
+    }
+
+    t.ver++;
+    LeaveCriticalSection(&t.cs);
+
+    LOG_INFO("reboot: sent to %d student(s)", cnt);
+    return cnt;
+}
+
+void lms_teacher_reboot_stats(int* pending, int* done, int* failed, int* skipped) {
+    int a = 0, b = 0, c = 0, d = 0;
+
+    EnterCriticalSection(&t.cs);
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* p = &t.peers[i];
+        if (!p->used) continue;
+        switch (p->reboot_state) {
+        case LMS_RB_SENT:
+        case LMS_RB_ACKED:  a++; break;
+        case LMS_RB_DONE:   b++; break;
+        case LMS_RB_FAILED: c++; break;
+        case LMS_RB_SKIPPED:d++; break;
+        default: break;
+        }
+    }
+    LeaveCriticalSection(&t.cs);
+
+    if (pending) *pending = a;
+    if (done)    *done = b;
+    if (failed)  *failed = c;
+    if (skipped) *skipped = d;
 }
 
 /* ---- 名单 ---- */

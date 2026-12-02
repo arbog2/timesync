@@ -21,13 +21,13 @@
 #include "util.h"
 #include "version.h"
 #include "service.h"
-#include "ntpserver.h"
 #include "watermark.h"
 #include "cguard.h"
 #include "trayguard.h"
 #include "netguard.h"
 #include "lms_studentcfg.h"
 #include "lms_notify.h"
+#include "lms_agent.h"
 
 // ---- 内部状态 ----
 static config_t*     s_cfg = NULL;
@@ -43,6 +43,7 @@ static HFONT         s_hFont = NULL;
 #define TIMER_WM_CHECK 96
 #define TIMER_TRAY_RETRY 97
 #define TIMER_ONCE_RESULT 98
+#define TIMER_REBOOT 95
 
 /* 水印自检间隔。切主题/explorer 重排 Z 序是低频事件，5 秒足够快，
    又不至于让"遍历一次 Z 序"变成可测的负担。 */
@@ -55,7 +56,6 @@ static HFONT         s_hFont = NULL;
    上限只用来兜住"子进程被拦在别处 / 崩溃"的死等。 */
 #define ONCE_RESULT_MAX_TRIES 100
 #define WM_SVC_DONE  (WM_APP + 101)
-#define WM_NTP_DONE  (WM_APP + 102)
 #define WM_STARTUP_DONE (WM_APP + 103)
 
 /* 开机自启动的增删在后台线程里做。
@@ -63,15 +63,15 @@ static HFONT         s_hFont = NULL;
    2~3 次 schtasks（每次最长等 8 秒），勾选时还会对 schtasks.exe 弹一次
    UAC——界面会冻结十几秒，而且用户看到的是"任务计划程序"请求授权而不是
    本程序，容易误判成中病毒。搬进工作线程后前台不卡，
-   与 svc_launch / ntp_launch 同一套模式。 */
+   与 svc_launch 同一套模式。 */
 typedef struct { HWND hwnd; bool enable; DWORD result; DWORD err; } startup_job_t;
 static volatile LONG s_startupBusy = 0;
 
 static volatile LONG s_svcBusy = 0;
 
 /* ---- 标签页布局：页面号、控件注册表、页面原点 ----
-   声明放在这里（而不是 build_ui 旁边），因为 refresh_service_status /
-   refresh_ntp_status 要用 s_curPage 判断"这些按钮当前该不该显示"。
+   声明放在这里（而不是 build_ui 旁边），因为 refresh_service_status
+   要用 s_curPage 判断"这些按钮当前该不该显示"。
 
    控件仍然全部是主窗口的直接子窗口：整个文件里到处是 GetDlgItem(hwnd, IDC_xxx)，
    挂到子页窗口上会让它们全部失效。代价是切换页要自己 ShowWindow，
@@ -113,11 +113,6 @@ static void refresh_status(HWND hwnd);
 
 typedef enum { SVC_OP_INSTALL = 1, SVC_OP_UNINSTALL, SVC_OP_START, SVC_OP_STOP } svc_op_t;
 typedef struct { HWND hwnd; svc_op_t op; DWORD result; DWORD err; } svc_job_t;
-
-// ---- 本机时钟服务 (W32Time NTP Server) ----
-static volatile LONG s_ntpBusy = 0;
-typedef enum { NTP_OP_ENABLE = 1, NTP_OP_DISABLE, NTP_OP_CHECK } ntp_op_t;
-typedef struct { HWND hwnd; ntp_op_t op; DWORD result; DWORD err; ntp_state_t st; } ntp_job_t;
 
 static void ensure_font(HWND hwnd) {
     if (s_hFont) return;
@@ -711,6 +706,14 @@ static void refresh_netlock_status(HWND hwnd) {
     _snwprintf(buf, 512, L"最近事件：%s", wlast[0] ? wlast : L"（无）");
     buf[511] = L'\0';
     SetWindowTextW(GetDlgItem(hwnd, IDC_LABEL_NETLOCK_LAST), buf);
+
+    /* 32 位程序在 64 位系统上改不了设备状态（SetupAPI 返回 ERROR_IN_WOW64），
+       提权也没用——不在这里说清楚，老师只会看到"禁用后没被拉回来"，
+       然后去怀疑守护没跑、权限不够，方向全错。 */
+    SetWindowTextW(GetDlgItem(hwnd, IDC_LABEL_NETLOCK_HINT),
+                    util_is_wow64()
+                    ? L"⚠ 32 位程序：64 位系统上启用不了被禁用的网卡，请改用 64 位包。"
+                    : L"勾选后立即写系统策略，需要管理员权限；装成系统服务后由服务常驻守护，关掉本界面也生效。");
 }
 
 /* 把这一页的五个复选框写回配置并落盘。
@@ -1024,102 +1027,6 @@ static void refresh_service_status(HWND hwnd) {
             CheckDlgButton(hwnd, IDC_CHECK_AUTOSTART, autostart_cached() ? BST_CHECKED : BST_UNCHECKED);
         }
     }
-}
-
-// ---- 本机时钟服务 (W32Time NTP Server) ----
-static void set_ntp_busy(HWND hwnd, BOOL busy) {
-    InterlockedExchange(&s_ntpBusy, busy ? 1 : 0);
-    EnableWindow(GetDlgItem(hwnd, IDC_BTN_NTP_ENABLE),  !busy);
-    EnableWindow(GetDlgItem(hwnd, IDC_BTN_NTP_DISABLE), !busy);
-    EnableWindow(GetDlgItem(hwnd, IDC_BTN_NTP_CHECK),   !busy);
-}
-static void refresh_ntp_status(HWND hwnd) {
-    if (InterlockedCompareExchange(&s_ntpBusy, 0, 0)) return;
-    ntp_state_t st = ntp_query_state();
-    const char* nameA = ntp_state_name(st);
-    WCHAR wName[64]; utf8_to_w(nameA, wName, 64);
-    WCHAR w[128];
-    _snwprintf(w, 128, L"本机时钟服务：%s", wName);
-    SetWindowTextW(GetDlgItem(hwnd, IDC_LABEL_NTP_STATUS), w);
-
-    WCHAR hint[256] = L"";
-    BOOL enabled = (st != NTP_DISABLED && st != NTP_UNKNOWN);
-    if (st == NTP_DISABLED) wcscpy(hint, L"未开启，学生机无法从本机同步时间。");
-    else if (st == NTP_ENABLED_RUNNING) wcscpy(hint, L"正常，本机正在通过 UDP 123 对外提供时间。");
-    else if (st == NTP_ENABLED_STOPPED) wcscpy(hint, L"W32Time 服务未运行，点击“检测”重试或手动启动。");
-    else if (st == NTP_ENABLED_FIREWALL_BLOCKED) wcscpy(hint, L"防火墙未放行 UDP 123，局域网可能无法访问。");
-    else wcscpy(hint, L"");
-    SetWindowTextW(GetDlgItem(hwnd, IDC_LABEL_NTP_HINT), hint);
-
-    BOOL onSvcPage2 = (s_curPage == PAGE_SERVICE);
-    ShowWindow(GetDlgItem(hwnd, IDC_BTN_NTP_ENABLE),  (onSvcPage2 && !enabled) ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(hwnd, IDC_BTN_NTP_DISABLE), (onSvcPage2 && enabled)  ? SW_SHOW : SW_HIDE);
-}
-static DWORD WINAPI ntp_worker_thread(LPVOID param) {
-    ntp_job_t* job = (ntp_job_t*)param;
-    job->result = 0; job->err = 0; job->st = NTP_UNKNOWN;
-    if (job->op == NTP_OP_ENABLE) {
-        if (ntp_enable()) { job->result = 1; job->st = ntp_query_state(); }
-        else job->err = GetLastError();
-    } else if (job->op == NTP_OP_DISABLE) {
-        if (ntp_disable()) { job->result = 1; job->st = ntp_query_state(); }
-        else job->err = GetLastError();
-    } else if (job->op == NTP_OP_CHECK) {
-        job->st = ntp_query_state();
-        job->result = 1;
-    }
-    PostMessageW(job->hwnd, WM_NTP_DONE, (WPARAM)job->op, (LPARAM)job);
-    return 0;
-}
-static void ntp_launch(HWND hwnd, ntp_op_t op) {
-    if (InterlockedCompareExchange(&s_ntpBusy, 1, 0) != 0) return;
-    if (op == NTP_OP_CHECK) {
-        ntp_job_t* job = (ntp_job_t*)calloc(1, sizeof(ntp_job_t));
-        if (!job) { InterlockedExchange(&s_ntpBusy, 0); return; }
-        job->hwnd = hwnd; job->op = op;
-        set_ntp_busy(hwnd, TRUE);
-        SetWindowTextW(GetDlgItem(hwnd, IDC_LABEL_NTP_STATUS), L"本机时钟服务：检测中…");
-        HANDLE th = CreateThread(NULL, 0, ntp_worker_thread, job, 0, NULL);
-        if (!th) { free(job); set_ntp_busy(hwnd, FALSE); refresh_ntp_status(hwnd); }
-        else CloseHandle(th);
-        return;
-    }
-    // 开启/关闭：未提权时 ntp_enable/disable 内部会自行 runas 提权，无需在此分发
-    ntp_job_t* job = (ntp_job_t*)calloc(1, sizeof(ntp_job_t));
-    if (!job) { InterlockedExchange(&s_ntpBusy, 0); return; }
-    job->hwnd = hwnd; job->op = op;
-    set_ntp_busy(hwnd, TRUE);
-    if (op == NTP_OP_ENABLE) SetWindowTextW(GetDlgItem(hwnd, IDC_LABEL_NTP_STATUS), L"本机时钟服务：正在开启…");
-    else SetWindowTextW(GetDlgItem(hwnd, IDC_LABEL_NTP_STATUS), L"本机时钟服务：正在关闭…");
-    HANDLE th = CreateThread(NULL, 0, ntp_worker_thread, job, 0, NULL);
-    if (!th) { free(job); set_ntp_busy(hwnd, FALSE); refresh_ntp_status(hwnd); }
-    else CloseHandle(th);
-}
-static void on_ntp_done(HWND hwnd, ntp_op_t op, ntp_job_t* job) {
-    set_ntp_busy(hwnd, FALSE);
-    DWORD err = job ? job->err : 0;
-    BOOL ok = job ? (job->result != 0) : FALSE;
-    ntp_state_t st = job ? job->st : NTP_UNKNOWN;
-    if (job) free(job);
-    if (op == NTP_OP_CHECK) {
-        refresh_ntp_status(hwnd);
-        return;
-    }
-    if (op == NTP_OP_ENABLE) {
-        if (ok) show_info(L"本机时钟服务已开启。\n已放行防火墙 UDP 123，局域网内可通过本机 IP 同步时间。", L"成功");
-        else {
-            if (err == ERROR_SERVICE_DISABLED || err == 1058) show_err(L"开启失败：W32Time 服务被禁用。\n已尝试将其改为“自动”仍失败，请手动打开 services.msc 将 Windows Time 设为“自动”后重试。", L"错误");
-            else if (err == ERROR_SERVICE_REQUEST_TIMEOUT || err == 1053) show_err(L"开启失败：W32Time 服务启动超时。\n请稍后点击“检测”重试，或手动在 services.msc 中启动 Windows Time。", L"错误");
-            else if (err == ERROR_ACCESS_DENIED || err == 5) show_err(L"开启失败：需要管理员权限。\n请在 UAC 弹窗中点“是”，或右键以管理员身份运行。", L"错误");
-            else if (err == 0) show_err(L"开启失败：未能完成配置。\n请确认已在 UAC 中允许提权，或右键以管理员身份运行后重试。", L"错误");
-            else { WCHAR m[256]; _snwprintf(m,256,L"开启失败，错误码 %lu。\n请以管理员身份重试。", err); show_err(m, L"错误"); }
-        }
-    } else if (op == NTP_OP_DISABLE) {
-        if (ok) show_info(L"本机时钟服务已关闭。", L"成功");
-        else { WCHAR m[256]; _snwprintf(m,256,L"关闭失败，错误码 %lu。", err); show_err(m, L"错误"); }
-    }
-    (void)st;
-    refresh_ntp_status(hwnd);
 }
 
 static DWORD WINAPI svc_worker_thread(LPVOID param) {
@@ -1473,17 +1380,6 @@ static void build_ui(HWND hwnd){
     create_button(hwnd, IDC_BTN_SVC_START,     L"启动服务",       440, 48, 68, 24, BS_PUSHBUTTON);
     create_button(hwnd, IDC_BTN_SVC_STOP,      L"停止服务",       516, 48, 68, 24, BS_PUSHBUTTON);
 
-    /* 本机时钟服务 (W32Time NTP Server)
-       坐标是页内坐标：组框在 y=104，里面的控件要再往下挪 104（原来那套
-       绝对坐标里它们自带偏移，搬到页里必须显式加上，否则会画到上面
-       那个"系统服务"组里去）。 */
-    create_group(hwnd, IDC_GROUP_NTPSERVER, L"本机时钟服务", 0, 104, 596, 96);
-    create_label(hwnd, IDC_LABEL_NTP_STATUS, L"本机时钟服务：检测中…", 12, 128, 260, 16);
-    create_label(hwnd, IDC_LABEL_NTP_HINT, L"", 12, 150, 340, 16);
-    create_button(hwnd, IDC_BTN_NTP_ENABLE,  L"开启时钟服务", 410, 124, 120, 26, BS_PUSHBUTTON);
-    create_button(hwnd, IDC_BTN_NTP_DISABLE, L"关闭时钟服务", 410, 124, 120, 26, BS_PUSHBUTTON);
-    create_button(hwnd, IDC_BTN_NTP_CHECK,   L"检测", 540, 124, 44, 26, BS_PUSHBUTTON);
-
     /* ================= 页 2：网络防护 ================= */
     s_buildPage = PAGE_NETLOCK;
     create_group(hwnd, IDC_GROUP_NETLOCK, L"网络防护（禁止打开网络设置）", 0, 0, 596, 300);
@@ -1571,6 +1467,63 @@ static void build_ui(HWND hwnd){
 }
 
 // ---- 窗口过程 ----
+/* 教师端要求重启整机：启用「关闭系统」特权后调用系统关机 API。
+   普通用户在 Windows 上默认就持有这条权限，不需要管理员；只有在组策略
+   把 SeShutdownPrivilege 收走的环境里才会失败，那种情况回一个 ok=0，
+   教师端立刻标"重启失败"，而不是让老师干等 5 分钟超时。
+
+   0 秒 + 强制 + 重启：机房无人值守，给倒计时只会被学生点"取消"。 */
+
+/* WIN32_LEAN_AND_MEAN 下这几个关机原因常量不一定可见，按 SDK 的取值补一份 */
+#ifndef SHTDN_REASON_MAJOR_MAINTENANCE
+#define SHTDN_REASON_MAJOR_MAINTENANCE  0x00030000
+#endif
+#ifndef SHTDN_REASON_MINOR_OTHER
+#define SHTDN_REASON_MINOR_OTHER        0x00000000
+#endif
+#ifndef SHTDN_REASON_FLAG_PLANNED
+#define SHTDN_REASON_FLAG_PLANNED       0x80000000
+#endif
+
+static void os_reboot(void) {
+    HANDLE tok = NULL;
+    bool priv = false;
+
+    if (OpenProcessToken(GetCurrentProcess(),
+                         TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+        TOKEN_PRIVILEGES tp;
+        ZeroMemory(&tp, sizeof(tp));
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+
+        if (LookupPrivilegeValueW(NULL, SE_SHUTDOWN_NAME, &tp.Privileges[0].Luid)) {
+            SetLastError(0);
+            if (AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL) &&
+                GetLastError() == ERROR_SUCCESS)
+                priv = true;
+        }
+        CloseHandle(tok);
+    }
+
+    if (!priv) {
+        LOG_ERROR("reboot: enable SeShutdownPrivilege failed err=%lu", GetLastError());
+        lms_agent_reboot_failed("没有关机权限");
+        return;
+    }
+
+    WCHAR msg[128] = L"";
+    utf8_to_w("教师端要求重启本机", msg, 128);
+
+    if (!InitiateSystemShutdownExW(NULL, msg, 0, TRUE, TRUE,
+            SHTDN_REASON_MAJOR_MAINTENANCE | SHTDN_REASON_MINOR_OTHER |
+            SHTDN_REASON_FLAG_PLANNED)) {
+        LOG_ERROR("reboot: InitiateSystemShutdownEx failed err=%lu", GetLastError());
+        lms_agent_reboot_failed("系统拒绝重启");
+        return;
+    }
+    LOG_INFO("reboot: system restart initiated");
+}
+
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
     /* 动态消息 ID 不能写进 case，在 switch 之前先判 */
     if (s_msgTaskbarCreated && msg == s_msgTaskbarCreated) {
@@ -1618,9 +1571,6 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
             SetTimer(hwnd, TIMER_WM_CHECK, WM_CHECK_MS, NULL);
             refresh_status(hwnd);
             refresh_service_status(hwnd);
-            refresh_ntp_status(hwnd);
-            // 首次进入后台静默检测一次，避免 1s 轮询里拉起 netsh 卡顿
-            ntp_launch(hwnd, NTP_OP_CHECK);
             return 0;
         case WM_NOTIFY: {
             /* 标签页切换：TabCtrl 把通知发给父窗口，这里按页显隐控件。
@@ -1635,7 +1585,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
                     /* 服务页的按钮是"装/卸、启/停 二选一"，由 refresh_* 决定
                        显示哪一个；切回来时要立刻刷新一次，否则会空白到下一次
                        定时器（最多 1 秒，但看起来像没反应）。 */
-                    if (sel == PAGE_SERVICE) { refresh_service_status(hwnd); refresh_ntp_status(hwnd); }
+                    if (sel == PAGE_SERVICE) refresh_service_status(hwnd);
                 }
                 return 0;
             }
@@ -1742,12 +1692,6 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
                         }
                         break;
                     }
-                    case IDC_BTN_NTP_ENABLE:  ntp_launch(hwnd, NTP_OP_ENABLE); break;
-                    case IDC_BTN_NTP_DISABLE: {
-                        if (MessageBoxW(hwnd, L"确定要关闭本机时钟服务吗？\n关闭后学生机将无法从本机同步时间。", L"确认", MB_YESNO|MB_ICONQUESTION)!=IDYES) break;
-                        ntp_launch(hwnd, NTP_OP_DISABLE); break;
-                    }
-                    case IDC_BTN_NTP_CHECK:   ntp_launch(hwnd, NTP_OP_CHECK); break;
 
                     /* ---- 网络防护 ---- */
                     case IDC_CHECK_NETLOCK: {
@@ -1830,18 +1774,23 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
             }
             else if (wp==TIMER_WM_CHECK) watermark_check();
             else if (wp==TIMER_ONCE_RESULT) poll_once_result(hwnd);
-            else if (wp==99) { KillTimer(hwnd, 99); refresh_service_status(hwnd); refresh_ntp_status(hwnd); }
+            else if (wp==TIMER_REBOOT) {
+                KillTimer(hwnd, TIMER_REBOOT);
+                /* 排队这几秒里老师可能刚好开始签到：此时不能再重启，
+                   否则锁屏卡片会被打断。教师端那边会按"没回来"超时。 */
+                if (lms_agent_in_checkin()) {
+                    LOG_WARN("reboot: aborted, checkin started while waiting");
+                    lms_agent_reboot_failed("签到中，拒绝重启");
+                } else {
+                    os_reboot();
+                }
+            }
+            else if (wp==99) { KillTimer(hwnd, 99); refresh_service_status(hwnd); }
             return 0;
         case WM_SVC_DONE: {
             svc_op_t op = (svc_op_t)wp;
             svc_job_t* job = (svc_job_t*)lp;
             on_svc_done(hwnd, op, job);
-            return 0;
-        }
-        case WM_NTP_DONE: {
-            ntp_op_t op = (ntp_op_t)wp;
-            ntp_job_t* job = (ntp_job_t*)lp;
-            on_ntp_done(hwnd, op, job);
             return 0;
         }
         case WM_LMS_NOTIFY:
@@ -1858,6 +1807,17 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
             trayguard_note_user_quit();
             service_set_stopping();
             DestroyWindow(hwnd);
+            return 0;
+        case WM_LMS_REBOOT:
+            /* 老师要求重启：按错峰秒数等一会儿再动手。
+               留 800ms 余量让 REBOOT_ACK 先从发送缓冲里出去，
+               否则学生端退得太快，教师端只看到"没收到确认"。 */
+            {
+                int delay = (int)wp;
+                if (delay < 0) delay = 0;
+                if (delay > 10) delay = 10;
+                SetTimer(hwnd, TIMER_REBOOT, (UINT)(delay * 1000 + 800), NULL);
+            }
             return 0;
         case WM_STARTUP_DONE: {
             startup_job_t* job = (startup_job_t*)lp;

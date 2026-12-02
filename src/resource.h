@@ -54,13 +54,8 @@
 #define IDC_LABEL_PWD_STATUS     1049
 #define IDC_CHECK_AUTOSTART      1050
 
-/* 本机时钟服务 (W32Time NTP Server) */
-#define IDC_GROUP_NTPSERVER      1051
-#define IDC_LABEL_NTP_STATUS     1052
-#define IDC_LABEL_NTP_HINT       1053
-#define IDC_BTN_NTP_ENABLE       1054
-#define IDC_BTN_NTP_DISABLE      1055
-#define IDC_BTN_NTP_CHECK        1056
+/* 本机时钟服务 (W32Time NTP Server) 的控件 ID 已移除：
+   该功能只在教师端（teacher.exe / lms_teachui.c）提供，学生端界面不再有此入口。 */
 
 /* 桌面水印 */
 #define IDC_CHECK_WATERMARK      1057
@@ -155,6 +150,18 @@
 #define IDC_LMS_BTN_UPD_APPLY     1236
 #define IDC_LMS_UPD_STAT          1237
 #define IDC_LMS_UPD_HINT          1238
+#define IDC_LMS_BTN_UPD_REBOOT    1250
+#define IDC_LMS_BTN_UPD_DEL       1253
+/* 批量管理：执行方式（全部 / 选中），四个动作按钮共用这一处范围 */
+#define IDC_LMS_UPD_SCOPE_LBL     1257
+#define IDC_LMS_UPD_SCOPE_ALL     1258
+#define IDC_LMS_UPD_SCOPE_SEL     1259
+#define IDC_LMS_UPD_SCOPE_HINT    1260
+/* 消息类型：一次消息 / 常驻消息 */
+#define IDC_LMS_MSG_ONCE           1254
+#define IDC_LMS_MSG_PIN            1255
+/* 系统设置：开通本机时钟服务（W32Time NTP Server） */
+#define IDC_LMS_BTN_NTPSRV         1256
 
 /* 签到明细 */
 #define IDC_LMS_BTN_ATT_MISS      1240
