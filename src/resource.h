@@ -179,4 +179,16 @@
 #define IDC_IMP_REPLACE           1231
 #define IDC_IMP_CANCEL            1232
 
+/* 富文本编辑器（教师端「消息推送」面板）
+   正文用 RichEdit50W，工具条与图片条是它的配套控件。 */
+#define IDC_LMS_RICH_BODY         1260   /* 正文 RichEdit */
+#define IDC_LMS_RICH_BAR          1261   /* 图片条（自绘） */
+#define IDC_LMS_RICH_B            1262   /* 加粗 */
+#define IDC_LMS_RICH_I            1263   /* 斜体 */
+#define IDC_LMS_RICH_U            1264   /* 下划线 */
+#define IDC_LMS_RICH_BIG          1265   /* 字号 + */
+#define IDC_LMS_RICH_SMALL        1266   /* 字号 - */
+#define IDC_LMS_RICH_COLOR        1267   /* 字颜色 */
+#define IDC_LMS_RICH_BULLET       1268   /* 项目符号 */
+
 #endif /* RESOURCE_H */

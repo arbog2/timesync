@@ -52,10 +52,33 @@ DWORD lms_teacher_version(void);
 
 /* all=true 时忽略 ips；否则只发给列表里的 IP。返回实际入队人数。
    sticky=true 发的是常驻消息：不阻断、不需要确认，学生端右下角一直显示，
-   直到教师端撤回（不受 10 分钟撤回窗口限制）。 */
+   直到教师端撤回（挂多久都能撤）。 */
 int  lms_teacher_send_msg(const char** ips, int n, bool all,
                           const char* title, const char* body, bool need_ack,
                           bool sticky);
+
+/* 富文本消息的载荷：RTF 正文 + 最多 6 张 PNG 图片。
+   函数内部对 rtf 和 png 都做深拷贝，调用方可以立即释放自己的缓冲。 */
+typedef struct {
+    const char*                rtf;
+    int                        rtf_len;
+    int                        img_n;
+    struct {
+        const unsigned char*   png;
+        int                   len;
+        int                   w, h;
+    } img[LMS_MAX_MSG_IMG];
+} lms_teacher_rich_t;
+
+/* 发富文本消息。rich 为 NULL 时按纯文本发送（此时 plain 必填）。
+   对不认识 richmsg 的老客户端自动降级成纯文本。返回实际入队人数，
+   负值是错误码：-1 服务未启动；-2 参数非法；-3 RTF 超限。 */
+int  lms_teacher_send_rich(const char** ips, int n, bool all,
+                           const char* title, const lms_teacher_rich_t* rich,
+                           const char* plain, bool need_ack, bool sticky);
+
+/* 上一次发送里因为客户端不支持而被降级成纯文本的台数。界面用它提示老师。 */
+int  lms_teacher_rich_degraded(void);
 
 /* 最近一条发送记录（给界面的撤回按钮/状态行用）。
    state 为 LMS_REC_*；counters 是各目标的实时汇总。没有记录时返回 false。 */

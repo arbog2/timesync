@@ -13,6 +13,7 @@
 #include "lms_roster.h"
 #include "lms_db.h"
 #include "lms_update.h"
+#include "lms_rich.h"
 #include "util.h"
 
 /* 发送记录里单个目标的状态（只在本文件内用，不进协议） */
@@ -24,9 +25,18 @@
 #define LMS_TS_LOST     5   /* 撤回帧已发但连接断了，等它重连再补一次 */
 
 #define LMS_MSG_RECORDS        8                 /* 保留最近几条发送记录 */
-#define LMS_RECALL_WINDOW_MS   (10 * 60 * 1000)  /* 超过就不能撤回 */
 #define LMS_RECALL_RETRY_MS    3000
 #define LMS_RECALL_MAX_TRY     2
+
+/* 一条富文本消息切出来的块。seq 是全局块号（rtf 的块在前，图片的块在后）。 */
+typedef struct {
+    unsigned char seg;        /* 0=rtf 1=img */
+    unsigned char idx;        /* 图片序号 */
+    int           off;        /* 在该段数据里的字节偏移 */
+    int           len;        /* 本块长度 */
+} lms_chunk_t;
+
+#define LMS_MAX_CHUNKS   224   /* rtf 192KB/16KB=12 块 + 6 张图各 32 块 */
 
 typedef struct {
     bool     used;
@@ -39,6 +49,18 @@ typedef struct {
     char     title[LMS_MAX_TITLE];
     char     body[LMS_MAX_BODY];
     int      state;          /* LMS_REC_* */
+
+    /* 富文本载荷（深拷贝）。断线补发、撤回都要用到，释放时必须一起放。 */
+    bool           rich;
+    char*          rich_rtf;
+    int            rich_rtf_len;
+    int            rich_img_n;
+    unsigned char* rich_img[LMS_MAX_MSG_IMG];
+    int            rich_img_len[LMS_MAX_MSG_IMG];
+    int            rich_img_w[LMS_MAX_MSG_IMG];
+    int            rich_img_h[LMS_MAX_MSG_IMG];
+    int            chunk_n;
+    lms_chunk_t    chunks[LMS_MAX_CHUNKS];
 
     int      n;              /* 目标数 */
     char     ip[LMS_MAX_PEERS][46];        /* 发送时的目标快照 */
@@ -109,6 +131,16 @@ typedef struct {
     bool     revoke_wait;
     int      checkin;
     time_t   checkin_wall;
+
+    /* 富文本分块发送状态（stop-and-wait）。rich_seq 是下一块要发的块号，
+       学生端每收完一块回 ACK(seq+1) 才继续。 */
+    bool     rich_active;
+    unsigned rich_id;
+    unsigned rich_session;
+    int      rich_seq;
+    int      rich_total;
+    DWORD    rich_at;
+    int      rich_try;
 
     int  cfg_state;
     int  guard_state;
@@ -181,6 +213,10 @@ static struct {
 
 static const lms_roster_row_t* peer_match_locked(const lms_peer_t* p);
 static void peers_rematch_locked(void);
+/* 富文本分块发送：实现放在文件后半部分，但 HELLO 补发和 tick 已经要用 */
+static void rich_send_begin_locked(lms_peer_t* p, lms_msg_rec_t* r);
+static void handle_rich_ack(lms_peer_t* p, const char* payload);
+static void rich_tick_locked(void);
 
 static lms_peer_info_t s_snap[LMS_MAX_PEERS];
 
@@ -553,10 +589,10 @@ static void handle_hello(lms_peer_t* p, const char* payload) {
        比原来只看 msg_active 多两种情况：
          · 「发给选中」的消息也能补（目标记在记录里）；
          · 已经确认过的不再弹第二次。
-       10 分钟只是撤回时限，不影响消息本身的有效期：没撤回就一直补。 */
+       消息没有时效：只要老师没撤回，就一直补。 */
     {
         lms_msg_rec_t* r = rec_last_normal_locked();
-        if (r && (r->state == LMS_REC_LIVE || r->state == LMS_REC_EXPIRED)) {
+        if (r && r->state == LMS_REC_LIVE) {
             bool target = r->all;
             int tk = -1;
             for (int k = 0; k < r->n; k++) {
@@ -568,15 +604,20 @@ static void handle_hello(lms_peer_t* p, const char* payload) {
                               p->msg_state == LMS_MS_CONFIRMED);
 
             if (target && !confirmed && !(tk >= 0 && r->ts[tk] == LMS_TS_DONE)) {
-                lms_msg_t m;
-                lms_msg_init(&m, LMS_T_MSG);
-                lms_msg_add_int(&m, "id", r->id);
-                lms_msg_add_int(&m, "s", r->session);
-                lms_msg_add_int(&m, "need_ack", r->need_ack ? 1 : 0);
-                lms_msg_add(&m, "title", r->title);
-                lms_msg_add(&m, "body", r->body);
-                peer_enqueue(p, m.b.p, m.b.len);
-                lms_msg_free(&m);
+                if (r->rich && strstr(p->caps, LMS_CAP_RICHMSG)) {
+                    /* 富文本消息断线补发：重新发 BEGIN，学生端会从头要块 */
+                    rich_send_begin_locked(p, r);
+                } else {
+                    lms_msg_t m;
+                    lms_msg_init(&m, LMS_T_MSG);
+                    lms_msg_add_int(&m, "id", r->id);
+                    lms_msg_add_int(&m, "s", r->session);
+                    lms_msg_add_int(&m, "need_ack", r->need_ack ? 1 : 0);
+                    lms_msg_add(&m, "title", r->title);
+                    lms_msg_add(&m, "body", r->body);
+                    peer_enqueue(p, m.b.p, m.b.len);
+                    lms_msg_free(&m);
+                }
 
                 p->msg_id = r->id;
                 p->msg_session = r->session;
@@ -635,6 +676,21 @@ static void handle_hello(lms_peer_t* p, const char* payload) {
 
 /* 以下 rec_* 都要求调用方已持有 t.cs。 */
 
+/* 释放记录里的富文本载荷。记录被复用、撤回完成或程序退出时都要调，
+   否则图片的堆内存会一直挂着。 */
+static void rec_free_rich(lms_msg_rec_t* r) {
+    if (!r) return;
+    if (r->rich_rtf) { free(r->rich_rtf); r->rich_rtf = NULL; }
+    for (int i = 0; i < LMS_MAX_MSG_IMG; i++) {
+        if (r->rich_img[i]) { free(r->rich_img[i]); r->rich_img[i] = NULL; }
+        r->rich_img_len[i] = 0;
+    }
+    r->rich_rtf_len = 0;
+    r->rich_img_n = 0;
+    r->chunk_n = 0;
+    r->rich = false;
+}
+
 static lms_msg_rec_t* rec_find_locked(unsigned id, unsigned sess) {
     if (!id) return NULL;
     /* sess 为 0 表示老学生端没带会话号：按当前会话查即可 */
@@ -677,6 +733,7 @@ static lms_msg_rec_t* rec_new_locked(unsigned id, bool all, bool need_ack,
                                      bool sticky, const char* title, const char* body) {
     lms_msg_rec_t* r = &t.msgs[t.msg_rec_next % LMS_MSG_RECORDS];
     t.msg_rec_next++;
+    rec_free_rich(r);              /* 槽位复用前先把上一条的图片释放掉 */
     memset(r, 0, sizeof(*r));
     r->used      = true;
     r->id        = id;
@@ -698,19 +755,6 @@ static void rec_add_target(lms_msg_rec_t* r, const char* ip) {
     strncpy(r->ip[r->n], ip, sizeof(r->ip[0]) - 1);
     r->ts[r->n] = LMS_TS_WAIT;   /* 已下发，等回执/确认 */
     r->n++;
-}
-
-static void rec_expire_locked(void) {
-    DWORD now = GetTickCount();
-    for (int i = 0; i < LMS_MSG_RECORDS; i++) {
-        lms_msg_rec_t* r = &t.msgs[i];
-        if (!r->used) continue;
-        /* 常驻消息不设时限：它本来就该挂到老师主动撤回为止 */
-        if (r->sticky) continue;
-        if ((r->state == LMS_REC_LIVE || r->state == LMS_REC_REVOKING) &&
-            now - r->sent_at > LMS_RECALL_WINDOW_MS)
-            r->state = LMS_REC_EXPIRED;
-    }
 }
 
 /* 按目标的撤回跟踪状态汇总记录状态。 */
@@ -785,7 +829,6 @@ static void resend_recalls_locked(lms_peer_t* p) {
 static void recall_tick_locked(void) {
     DWORD now = GetTickCount();
     bool changed = false;
-    rec_expire_locked();
 
     for (int i = 0; i < LMS_MSG_RECORDS; i++) {
         lms_msg_rec_t* r = &t.msgs[i];
@@ -924,6 +967,7 @@ static void dispatch(lms_peer_t* p, const char* payload) {
         return;
     }
     if (strcmp(type, LMS_T_MSG_ACK) == 0) { handle_msg_ack(p, payload); return; }
+    if (strcmp(type, LMS_T_MSG_RICH_ACK) == 0) { handle_rich_ack(p, payload); return; }
     if (strcmp(type, LMS_T_CFG_ACK) == 0) { handle_cfg_ack(p, payload, false); return; }
     if (strcmp(type, LMS_T_GUARD_ACK) == 0) { handle_cfg_ack(p, payload, true); return; }
     if (strcmp(type, LMS_T_UPD_ACK) == 0)    { handle_upd_ack(p, payload); return; }
@@ -1223,6 +1267,7 @@ static DWORD WINAPI teacher_thread(LPVOID param) {
 
         /* 撤回的重试/超时：每 200ms 一轮，3 秒没回执重发一次，两次为限 */
         recall_tick_locked();
+        rich_tick_locked();
         upd_tick_locked();
         reboot_tick_locked();
 
@@ -1455,6 +1500,256 @@ int lms_teacher_snapshot(lms_peer_info_t* out, int cap) {
     return n;
 }
 
+/* ------------------------------------------------------------------ */
+/* 富文本消息：分块下发                                               */
+/* ------------------------------------------------------------------ */
+
+/* 一次广播里混着"支持富文本"和"只支持纯文本"两种学生时，不能一半富文本
+   一半纯文本——同一条消息会出现两张卡片（学生端按 id 去重，但纯文本那张
+   是另一个帧类型，挡不住）。所以只要有一台不支持，整条降级成纯文本。 */
+static int s_degraded_count;
+
+int lms_teacher_rich_degraded(void) {
+    return s_degraded_count;
+}
+
+/* 发 BEGIN：告诉学生端这条消息有多大、分几块。调用方必须持锁。 */
+static void rich_send_begin_locked(lms_peer_t* p, lms_msg_rec_t* r) {
+    char lens[128] = "";
+    for (int i = 0; i < r->rich_img_n; i++) {
+        char one[16];
+        _snprintf(one, sizeof(one), "%s%d", i ? "," : "", r->rich_img_len[i]);
+        strncat(lens, one, sizeof(lens) - strlen(lens) - 1);
+    }
+
+    lms_msg_t b;
+    lms_msg_init(&b, LMS_T_MSG_RICH_BEGIN);
+    lms_msg_add_int(&b, "id", r->id);
+    lms_msg_add_int(&b, "s", r->session);
+    lms_msg_add_int(&b, "need_ack", r->need_ack ? 1 : 0);
+    lms_msg_add_int(&b, "sticky", r->sticky ? 1 : 0);
+    lms_msg_add_int(&b, "rtf_len", r->rich_rtf_len);
+    lms_msg_add_int(&b, "img_n", r->rich_img_n);
+    lms_msg_add_int(&b, "total", r->chunk_n);
+    lms_msg_add(&b, "img_len", lens);
+    lms_msg_add(&b, "title", r->title);
+    peer_enqueue(p, b.b.p, b.b.len);
+    lms_msg_free(&b);
+
+    p->rich_active = true;
+    p->rich_id = r->id;
+    p->rich_session = r->session;
+    p->rich_seq = 0;
+    p->rich_total = r->chunk_n;
+    p->rich_at = GetTickCount();
+    p->rich_try = 0;
+}
+
+/* 发第 p->rich_seq 块。调用方必须持锁。 */
+static void rich_send_chunk_locked(lms_peer_t* p) {
+    if (!p->rich_active) return;
+    lms_msg_rec_t* r = rec_find_locked(p->rich_id, p->rich_session);
+    if (!r || !r->rich) { p->rich_active = false; return; }
+
+    if (p->rich_seq >= r->chunk_n) {
+        /* 收齐了，发 END 收尾 */
+        lms_msg_t e;
+        lms_msg_init(&e, LMS_T_MSG_RICH_END);
+        lms_msg_add_int(&e, "id", p->rich_id);
+        lms_msg_add_int(&e, "s", p->rich_session);
+        peer_enqueue(p, e.b.p, e.b.len);
+        lms_msg_free(&e);
+        p->rich_active = false;
+        LOG_INFO("lms-teacher: rich msg %u/%u done for %s",
+                 p->rich_session, p->rich_id, p->ip);
+        return;
+    }
+
+    const lms_chunk_t* c = &r->chunks[p->rich_seq];
+    const unsigned char* data;
+    int len;
+    if (c->seg == 0) {
+        data = (const unsigned char*)r->rich_rtf + c->off;
+        len = c->len;
+    } else {
+        data = r->rich_img[c->idx] + c->off;
+        len = c->len;
+    }
+
+    char* b64 = lms_b64_encode(data, len);
+    if (!b64) { p->rich_active = false; return; }
+
+    lms_msg_t m;
+    lms_msg_init(&m, LMS_T_MSG_RICH_CHUNK);
+    lms_msg_add_int(&m, "id", p->rich_id);
+    lms_msg_add_int(&m, "s", p->rich_session);
+    lms_msg_add_int(&m, "seq", p->rich_seq);
+    lms_msg_add_int(&m, "seg", c->seg);
+    lms_msg_add_int(&m, "idx", c->idx);
+    lms_msg_add(&m, "data", b64);
+    peer_enqueue(p, m.b.p, m.b.len);
+    lms_msg_free(&m);
+    free(b64);
+
+    p->rich_at = GetTickCount();
+    p->rich_try = 0;
+}
+
+/* 学生端回 ACK：它已经收下 seq 这块，请求 seq+1。 */
+static void handle_rich_ack(lms_peer_t* p, const char* payload) {
+    unsigned id = (unsigned)lms_msg_get_int(payload, "id", 0);
+    unsigned sess = (unsigned)lms_msg_get_int(payload, "s", 0);
+    int seq = lms_msg_get_int(payload, "seq", -1);
+    if (!p->rich_active || id != p->rich_id || seq < 0) return;
+    if (sess && p->rich_session && sess != p->rich_session) return;
+
+    EnterCriticalSection(&t.cs);
+    /* ACK 的 seq 语义是"接下来要哪一块"：学生端收完 BEGIN 就请求第 0 块，
+       收完第 N 块就请求第 N+1 块。这里直接照它说的发。 */
+    p->rich_seq = seq;
+    rich_send_chunk_locked(p);
+    LeaveCriticalSection(&t.cs);
+}
+
+/* 超时重发：3 秒没等到 ACK 就把当前块再发一遍，最多两次。 */
+static void rich_tick_locked(void) {
+    DWORD now = GetTickCount();
+    bool changed = false;
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* p = &t.peers[i];
+        if (!p->used || !p->online || !p->rich_active) continue;
+        if (now - p->rich_at < 3000) continue;
+        if (p->rich_try >= 2) {
+            LOG_WARN("lms-teacher: rich msg %u/%u timeout on %s",
+                     p->rich_session, p->rich_id, p->ip);
+            p->rich_active = false;
+            changed = true;
+            continue;
+        }
+        p->rich_try++;
+        rich_send_chunk_locked(p);
+        changed = true;
+    }
+    if (changed) t.ver++;
+}
+
+int lms_teacher_send_rich(const char** ips, int n, bool all,
+                           const char* title, const lms_teacher_rich_t* rich,
+                           const char* plain, bool need_ack, bool sticky) {
+    if (!t.th) return -1;
+    if (!title || !title[0]) return -2;
+    if (!rich && (!plain || !plain[0])) return -2;
+    if (!all && (!ips || n <= 0)) return -2;
+    if (rich && rich->rtf_len > LMS_MAX_RTF) return -3;
+
+    s_degraded_count = 0;
+
+    if (rich) {
+        int total = 0, unsupported = 0;
+        EnterCriticalSection(&t.cs);
+        for (int i = 0; i < LMS_MAX_PEERS; i++) {
+            lms_peer_t* p = &t.peers[i];
+            if (!p->used || !p->online) continue;
+            if (!all && !target_match(p, ips, n)) continue;
+            total++;
+            if (!strstr(p->caps, LMS_CAP_RICHMSG)) unsupported++;
+        }
+        LeaveCriticalSection(&t.cs);
+
+        if (total == 0) return -4;
+        if (unsupported > 0) {
+            /* 有人只认纯文本：整条降级，别做一半一半 */
+            char pbuf[LMS_MAX_BODY] = "";
+            lms_rich_to_plain(rich->rtf, rich->rtf_len, pbuf, sizeof(pbuf));
+            if (!pbuf[0]) return -2;
+            s_degraded_count = unsupported;
+            return lms_teacher_send_msg(ips, n, all, title, pbuf, need_ack, sticky);
+        }
+    }
+
+    EnterCriticalSection(&t.cs);
+    unsigned id = ++t.msg_seq;
+    if (sticky) need_ack = false;
+
+    lms_msg_rec_t* rec = rec_new_locked(id, all, need_ack, sticky, title, "");
+
+    if (rich) {
+        rec->rich = true;
+        rec->rich_rtf = (char*)malloc((size_t)rich->rtf_len);
+        if (!rec->rich_rtf) {
+            rec->used = false;
+            LeaveCriticalSection(&t.cs);
+            return -5;
+        }
+        memcpy(rec->rich_rtf, rich->rtf, (size_t)rich->rtf_len);
+        rec->rich_rtf_len = rich->rtf_len;
+        rec->rich_img_n = rich->img_n;
+        for (int i = 0; i < rich->img_n && i < LMS_MAX_MSG_IMG; i++) {
+            rec->rich_img[i] = (unsigned char*)malloc((size_t)rich->img[i].len);
+            if (!rec->rich_img[i]) continue;
+            memcpy(rec->rich_img[i], rich->img[i].png, (size_t)rich->img[i].len);
+            rec->rich_img_len[i] = rich->img[i].len;
+            rec->rich_img_w[i] = rich->img[i].w;
+            rec->rich_img_h[i] = rich->img[i].h;
+        }
+        /* 块目录：rtf 的块在前，图片的块按序号在后。seq 是全局块号，
+           学生端只要按 seq 依次请求就行，不用自己算偏移。 */
+        for (int off = 0; off < rec->rich_rtf_len && rec->chunk_n < LMS_MAX_CHUNKS;
+             off += LMS_MAX_CHUNK) {
+            lms_chunk_t* c = &rec->chunks[rec->chunk_n++];
+            c->seg = 0;
+            c->idx = 0;
+            c->off = off;
+            c->len = (rec->rich_rtf_len - off < LMS_MAX_CHUNK)
+                     ? rec->rich_rtf_len - off : LMS_MAX_CHUNK;
+        }
+        for (int i = 0; i < rec->rich_img_n; i++) {
+            int len = rec->rich_img_len[i];
+            for (int off = 0; off < len && rec->chunk_n < LMS_MAX_CHUNKS; off += LMS_MAX_CHUNK) {
+                lms_chunk_t* c = &rec->chunks[rec->chunk_n++];
+                c->seg = 1;
+                c->idx = (unsigned char)i;
+                c->off = off;
+                c->len = (len - off < LMS_MAX_CHUNK) ? len - off : LMS_MAX_CHUNK;
+            }
+        }
+    }
+
+    char lens[128] = "";
+    if (rich) {
+        for (int i = 0; i < rec->rich_img_n; i++) {
+            char one[16];
+            _snprintf(one, sizeof(one), "%s%d", i ? "," : "", rec->rich_img_len[i]);
+            strncat(lens, one, sizeof(lens) - strlen(lens) - 1);
+        }
+    }
+
+    int cnt = 0;
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* p = &t.peers[i];
+        if (!p->used || !p->online) continue;
+        if (!all && !target_match(p, ips, n)) continue;
+        if (!strstr(p->caps, LMS_CAP_RICHMSG)) continue;
+
+        if (!sticky) {
+            p->msg_id = id;
+            p->msg_session = t.session;
+            p->msg_state = LMS_MS_SENT;
+            p->revoke_wait = false;
+        }
+        rec_add_target(rec, p->ip);
+        rich_send_begin_locked(p, rec);
+        cnt++;
+    }
+    if (cnt == 0) rec->used = false;
+    t.ver++;
+    LeaveCriticalSection(&t.cs);
+
+    LOG_INFO("lms-teacher: rich msg %u sent to %d student(s), chunks=%d, imgs=%d",
+             id, cnt, rec->chunk_n, rec->rich_img_n);
+    return cnt;
+}
+
 int lms_teacher_send_msg(const char** ips, int n, bool all,
                          const char* title, const char* body, bool need_ack,
                          bool sticky) {
@@ -1545,7 +1840,6 @@ bool lms_teacher_last_msg(lms_msg_info_t* out) {
     if (!t.th) return false;
 
     EnterCriticalSection(&t.cs);
-    rec_expire_locked();
     lms_msg_rec_t* r = rec_last_locked();
     if (!r) { LeaveCriticalSection(&t.cs); return false; }
 
@@ -1582,12 +1876,12 @@ bool lms_teacher_last_msg(lms_msg_info_t* out) {
     return true;
 }
 
-/* 撤回一条记录。调用方必须持锁，并已做过 rec_expire_locked。
-   返回发出的 CLEAR 帧数；负值是错误码（-1 没有记录 / -2 过期 / -3 已全部确认）。 */
+/* 撤回一条记录。调用方必须持锁。
+   撤回不设时间窗口：记录还在就能撤。
+   返回发出的 CLEAR 帧数；负值是错误码（-1 没有记录 / -3 已全部确认）。 */
 static int recall_record_locked(lms_msg_rec_t* r) {
     if (!r) return -1;
     if (r->state == LMS_REC_REVOKED) return 0;
-    if (r->state == LMS_REC_EXPIRED) return -2;
     if (r->state == LMS_REC_CLOSED)  return -3;
 
     /* 关键：撤掉"当前广播"标记。否则断线学生在撤回之后重连，HELLO 分支
@@ -1643,7 +1937,6 @@ int lms_teacher_recall_last(void) {
     if (!t.th) return -1;
 
     EnterCriticalSection(&t.cs);
-    rec_expire_locked();
     int rc = recall_record_locked(rec_last_locked());
     LeaveCriticalSection(&t.cs);
     return rc;
@@ -1661,7 +1954,7 @@ bool lms_teacher_pin_active(void) {
     return on;
 }
 
-/* 撤回常驻消息：不受 10 分钟窗口限制，挂多久都能撤 */
+/* 撤回常驻消息：挂多久都能撤 */
 int lms_teacher_recall_pin(void) {
     if (!t.th) return -1;
 

@@ -8,6 +8,12 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+/* C++ 文件（lms_img.cpp）也要用这些函数。不加 extern "C" 的话 C++ 编译器会
+   给符号加修饰，链接时找不到 C 编译出来的实现。 */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* ---------- logging ---------- */
 #define LOG_LEVEL_DEBUG 0
 #define LOG_LEVEL_INFO  1
@@ -97,5 +103,9 @@ int util_vercmp(const char* a, const char* b);
 /* windows FILETIME helpers */
 uint64_t util_filetime_to_unix_ms(const FILETIME* ft);
 void     util_unix_ms_to_filetime(uint64_t ms, FILETIME* ft);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* UTIL_H */

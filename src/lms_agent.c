@@ -9,6 +9,7 @@
 #include "lms_agent.h"
 #include "lms_net.h"
 #include "lms_guard.h"
+#include "lms_rich.h"
 #include "util.h"
 #include "cguard.h"
 #include "watermark.h"
@@ -853,6 +854,190 @@ static void upd_on_apply(const char* payload) {
     if (a.hwnd) PostMessage(a.hwnd, WM_LMS_UPDATE_APPLY, 0, 0);
 }
 
+/* ------------------------------------------------------------------ */
+/* 富文本消息：分块接收                                               */
+/* ------------------------------------------------------------------ */
+
+/* 组装上下文。网络线程是单线程的，这里不需要额外加锁。
+   一次只组装一条：新来一条 BEGIN 就把旧的丢掉（教师端会重发）。 */
+typedef struct {
+    bool           used;
+    unsigned       id, session;
+    int            need_ack, sticky;
+    char           title[LMS_MAX_TITLE];
+    int            rtf_len, rtf_got;
+    int            img_n;
+    int            img_len[LMS_MAX_MSG_IMG];
+    int            img_got[LMS_MAX_MSG_IMG];
+    int            total, got;
+    char*          rtf;
+    unsigned char* img[LMS_MAX_MSG_IMG];
+    DWORD          at;
+} rich_asm_t;
+
+static rich_asm_t s_rich;
+
+static void rich_drop(void) {
+    if (s_rich.rtf) { free(s_rich.rtf); s_rich.rtf = NULL; }
+    for (int i = 0; i < LMS_MAX_MSG_IMG; i++) {
+        if (s_rich.img[i]) { free(s_rich.img[i]); s_rich.img[i] = NULL; }
+        s_rich.img_got[i] = 0;
+    }
+    memset(&s_rich, 0, sizeof(s_rich));
+}
+
+/* 请求第 seq 块。ACK 的 seq 语义是"接下来要哪一块"。 */
+static void rich_request(unsigned id, unsigned sess, int seq) {
+    lms_msg_t m;
+    lms_msg_init(&m, LMS_T_MSG_RICH_ACK);
+    lms_msg_add_int(&m, "id", id);
+    lms_msg_add_int(&m, "s", sess);
+    lms_msg_add_int(&m, "seq", seq);
+    send_payload((const char*)m.b.p, m.b.len);
+    lms_msg_free(&m);
+}
+
+/* "1024,2048" → 长度表 */
+static int rich_parse_lens(const char* csv, int* out, int maxn) {
+    int n = 0;
+    const char* p = csv;
+    while (*p && n < maxn) {
+        while (*p == ',' || *p == ' ') p++;
+        if (*p < '0' || *p > '9') break;
+        int v = 0;
+        while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+        out[n++] = v;
+    }
+    return n;
+}
+
+static void rich_on_begin(const char* payload) {
+    unsigned id = (unsigned)lms_msg_get_int(payload, "id", 0);
+    unsigned sess = (unsigned)lms_msg_get_int(payload, "s", 0);
+    int total = lms_msg_get_int(payload, "total", 0);
+    int rtf_len = lms_msg_get_int(payload, "rtf_len", 0);
+    int img_n = lms_msg_get_int(payload, "img_n", 0);
+    if (!id || total <= 0 || total > 4096) return;
+    if (rtf_len < 0 || rtf_len > LMS_MAX_RTF) return;
+    if (img_n < 0 || img_n > LMS_MAX_MSG_IMG) return;
+
+    rich_drop();
+    memset(&s_rich, 0, sizeof(s_rich));
+    s_rich.used = true;
+    s_rich.id = id;
+    s_rich.session = sess;
+    s_rich.need_ack = lms_msg_get_int(payload, "need_ack", 1);
+    s_rich.sticky = lms_msg_get_int(payload, "sticky", 0);
+    s_rich.rtf_len = rtf_len;
+    s_rich.img_n = img_n;
+    s_rich.total = total;
+    s_rich.at = GetTickCount();
+    lms_msg_get(payload, "title", s_rich.title, sizeof(s_rich.title));
+
+    char lens[192] = "";
+    lms_msg_get(payload, "img_len", lens, sizeof(lens));
+    rich_parse_lens(lens, s_rich.img_len, LMS_MAX_MSG_IMG);
+
+    if (rtf_len > 0) {
+        s_rich.rtf = (char*)malloc((size_t)rtf_len + 1);
+        if (!s_rich.rtf) { rich_drop(); return; }
+    }
+    for (int i = 0; i < img_n; i++) {
+        if (s_rich.img_len[i] <= 0 || s_rich.img_len[i] > LMS_MAX_IMG_BYTES) continue;
+        s_rich.img[i] = (unsigned char*)malloc((size_t)s_rich.img_len[i]);
+        if (!s_rich.img[i]) { rich_drop(); return; }
+    }
+
+    LOG_INFO("lms: rich begin %u/%u rtf=%d img=%d total=%d",
+             sess, id, rtf_len, img_n, total);
+    rich_request(id, sess, 0);
+}
+
+static void rich_on_chunk(const char* payload) {
+    if (!s_rich.used) return;
+    unsigned id = (unsigned)lms_msg_get_int(payload, "id", 0);
+    unsigned sess = (unsigned)lms_msg_get_int(payload, "s", 0);
+    int seq = lms_msg_get_int(payload, "seq", -1);
+    int seg = lms_msg_get_int(payload, "seg", 0);
+    int idx = lms_msg_get_int(payload, "idx", 0);
+    if (id != s_rich.id) return;
+    if (sess && s_rich.session && sess != s_rich.session) return;
+    if (seq < 0 || seq >= s_rich.total) return;
+    if (idx < 0 || idx >= LMS_MAX_MSG_IMG) return;
+
+    /* 16KB 原始数据 → 21.8KB base64，32KB 缓冲够用 */
+    static char b64[40 * 1024];
+    if (!lms_msg_get(payload, "data", b64, sizeof(b64)) || !b64[0]) return;
+
+    size_t bl = strlen(b64);
+    unsigned char* raw = (unsigned char*)malloc(bl);
+    if (!raw) return;
+    int n = lms_b64_decode(b64, raw, (int)bl);
+    if (n <= 0) { free(raw); return; }
+
+    if (seg == 0) {
+        if (s_rich.rtf && s_rich.rtf_got + n <= s_rich.rtf_len) {
+            memcpy(s_rich.rtf + s_rich.rtf_got, raw, (size_t)n);
+            s_rich.rtf_got += n;
+        }
+    } else {
+        if (s_rich.img[idx] && s_rich.img_got[idx] + n <= s_rich.img_len[idx]) {
+            memcpy(s_rich.img[idx] + s_rich.img_got[idx], raw, (size_t)n);
+            s_rich.img_got[idx] += n;
+        }
+    }
+    free(raw);
+    s_rich.got++;
+    rich_request(id, sess, seq + 1);
+}
+
+static void rich_on_end(void) {
+    if (!s_rich.used) return;
+    /* 长度对不上说明中间少了一块，直接丢，别把半截内容弹到学生屏上 */
+    if (s_rich.rtf_got != s_rich.rtf_len) {
+        LOG_WARN("lms: rich %u/%u rtf incomplete %d/%d",
+                 s_rich.session, s_rich.id, s_rich.rtf_got, s_rich.rtf_len);
+        rich_drop();
+        return;
+    }
+    for (int i = 0; i < s_rich.img_n; i++) {
+        if (s_rich.img_got[i] != s_rich.img_len[i]) {
+            LOG_WARN("lms: rich %u/%u img %d incomplete", s_rich.session, s_rich.id, i);
+            rich_drop();
+            return;
+        }
+    }
+
+    lms_rich_payload_t* pay = lms_rich_alloc();
+    if (!pay) { rich_drop(); return; }
+    pay->rtf = s_rich.rtf;
+    s_rich.rtf = NULL;                 /* 所有权转给 payload */
+    pay->rtf_len = s_rich.rtf_len;
+    pay->img_n = s_rich.img_n;
+    for (int i = 0; i < s_rich.img_n; i++) {
+        pay->img[i].png = s_rich.img[i];
+        s_rich.img[i] = NULL;
+        pay->img[i].len = s_rich.img_len[i];
+    }
+
+    lms_ui_msg_t* m = (lms_ui_msg_t*)calloc(1, sizeof(*m));
+    if (!m) { lms_rich_free(pay); rich_drop(); return; }
+    m->kind = s_rich.sticky ? LMS_UI_MSG_PIN : LMS_UI_MSG;
+    m->id = s_rich.id;
+    m->session = s_rich.session;
+    m->need_ack = s_rich.need_ack;
+    strncpy(m->title, s_rich.title, sizeof(m->title) - 1);
+    m->rich = pay;
+
+    LOG_INFO("lms: rich message %u/%u assembled (%d bytes rtf, %d img)",
+             s_rich.session, s_rich.id, pay->rtf_len, pay->img_n);
+    rich_drop();
+    if (!PostMessage(a.hwnd, WM_LMS_NOTIFY, 0, (LPARAM)m)) {
+        free(m);
+        lms_rich_free(pay);
+    }
+}
+
 static void dispatch(const char* payload) {
     const char* type = lms_msg_type(payload);
 
@@ -873,6 +1058,10 @@ static void dispatch(const char* payload) {
         send_pong();
         return;
     }
+    if (strcmp(type, LMS_T_MSG_RICH_BEGIN) == 0) { rich_on_begin(payload); return; }
+    if (strcmp(type, LMS_T_MSG_RICH_CHUNK) == 0) { rich_on_chunk(payload); return; }
+    if (strcmp(type, LMS_T_MSG_RICH_END) == 0)   { rich_on_end(); return; }
+    if (strcmp(type, LMS_T_MSG_RICH_ABORT) == 0) { rich_drop(); return; }
     if (strcmp(type, LMS_T_MSG) == 0) {
         unsigned int id = (unsigned int)lms_msg_get_int(payload, "id", 0);
         unsigned int sess = (unsigned int)lms_msg_get_int(payload, "s", 0);
@@ -906,6 +1095,13 @@ static void dispatch(const char* payload) {
         return;
     }
     if (strcmp(type, LMS_T_MSG_CLEAR) == 0) {
+        /* 撤回一条还在组装的富文本消息：直接丢掉，别等它收完 */
+        unsigned cid = (unsigned)lms_msg_get_int(payload, "id", 0);
+        unsigned cs = (unsigned)lms_msg_get_int(payload, "s", 0);
+        if (s_rich.used && cid && cid == s_rich.id &&
+            (!cs || !s_rich.session || cs == s_rich.session)) {
+            rich_drop();
+        }
         post_simple(LMS_UI_MSG_CLEAR, payload);
         return;
     }
@@ -1059,7 +1255,8 @@ static bool try_connect(void) {
     lms_msg_add(&m, "build", selfBuild[0] ? selfBuild : "0.0.0.0");
     lms_msg_add(&m, "arch", util_arch());
     /* 能力声明：教师端据此判断能否保证撤回生效（老学生端不发这个字段） */
-    lms_msg_add(&m, "cap", LMS_CAP_RECALL "," LMS_CAP_UPDATE "," LMS_CAP_REBOOT_OS);
+    lms_msg_add(&m, "cap", LMS_CAP_RECALL "," LMS_CAP_UPDATE "," LMS_CAP_REBOOT_OS
+                "," LMS_CAP_RICHMSG);
     /* 进程启动时刻 + 本次开机时刻（unix 秒）：教师端判"整机重启完成"用。
        只看"断线又上线"会把网络抖动当成重启成功；只看进程启动时刻，
        客户端崩溃被看门狗拉回来也会被当成重启。两个都变才算真重启。 */

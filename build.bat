@@ -60,7 +60,7 @@ REM Windows 7 SP1 target: 0x0601 = Win7 RTM/SP1, NTDDI 0x06010000.
 REM /SUBSYSTEM:WINDOWS,6.01 + /OSVERSION:6.1 set the PE minimum OS fields.
 set CFLAGS=/nologo /O1 /MT /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DWIN32_LEAN_AND_MEAN /D_WINSOCK_DEPRECATED_NO_WARNINGS /DFD_SETSIZE=512 /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /DNTDDI_VERSION=0x06010000
 set LFLAGS=/nologo /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS,6.01 /OSVERSION:6.1 /ENTRY:mainCRTStartup
-set LIBS=version.lib kernel32.lib user32.lib gdi32.lib advapi32.lib shell32.lib ws2_32.lib ntdll.lib ole32.lib comctl32.lib comdlg32.lib bcrypt.lib wtsapi32.lib userenv.lib setupapi.lib cfgmgr32.lib iphlpapi.lib
+set LIBS=version.lib kernel32.lib user32.lib gdi32.lib advapi32.lib shell32.lib ws2_32.lib ntdll.lib ole32.lib comctl32.lib comdlg32.lib bcrypt.lib wtsapi32.lib userenv.lib setupapi.lib cfgmgr32.lib iphlpapi.lib gdiplus.lib
 
 echo [build] toolset %MTOOLS%  SDK %SDKVER%  arch x64
 
@@ -81,17 +81,17 @@ if errorlevel 1 goto :fail
 
 echo [build] compiling student sources...
 "%CL_EXE%" %CFLAGS% /I"%SDKINC%\um" /I"%SDKINC%\shared" /I"%SDKINC%\ucrt" /I"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\include" ^
-  /c src\util.c src\config.c src\config_extra.c src\ntp.c src\timeset.c src\service.c src\task.c src\auth.c src\startup.c src\ntpserver.c src\watermark.c src\cguard.c src\trayguard.c src\netguard.c src\lms_net.c src\lms_agent.c src\lms_guard.c src\lms_notify.c src\lms_studentcfg.c src\window.c src\main.c
+  /c src\util.c src\config.c src\config_extra.c src\ntp.c src\timeset.c src\service.c src\task.c src\auth.c src\startup.c src\ntpserver.c src\watermark.c src\cguard.c src\trayguard.c src\netguard.c src\lms_net.c src\lms_agent.c src\lms_guard.c src\lms_notify.c src\lms_studentcfg.c src\lms_rich.c src\lms_img.cpp src\window.c src\main.c
 if errorlevel 1 goto :fail
 
 echo [build] compiling teacher sources...
 "%CL_EXE%" %CFLAGS% /I"%SDKINC%\um" /I"%SDKINC%\shared" /I"%SDKINC%\ucrt" /I"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\include" ^
-  /Isrc\third_party\sqlite /c src\lms_teacher.c src\lms_teachui.c src\lms_roster.c src\lms_inflate.c src\lms_zip.c src\lms_xlsx.c src\lms_db.c src\lms_update.c src\teacher_main.c
+  /Isrc\third_party\sqlite /c src\lms_teacher.c src\lms_teachui.c src\lms_roster.c src\lms_inflate.c src\lms_zip.c src\lms_xlsx.c src\lms_db.c src\lms_update.c src\lms_teachrich.c src\lms_rich.c src\lms_img.cpp src\teacher_main.c
 if errorlevel 1 goto :fail
 
-set "SHARED=util.obj config.obj config_extra.obj ntpserver.obj lms_net.obj"
-set "STUDENT= ntp.obj timeset.obj service.obj task.obj auth.obj startup.obj watermark.obj cguard.obj trayguard.obj netguard.obj lms_agent.obj lms_guard.obj lms_notify.obj lms_studentcfg.obj window.obj main.obj"
-set "TEACHER= lms_teacher.obj lms_teachui.obj lms_roster.obj lms_inflate.obj lms_zip.obj lms_xlsx.obj lms_db.obj lms_update.obj sqlite3.obj teacher_main.obj"
+set "SHARED=util.obj config.obj config_extra.obj ntpserver.obj lms_net.obj lms_rich.obj lms_img.obj"
+set "STUDENT= ntp.obj timeset.obj service.obj task.obj auth.obj startup.obj watermark.obj cguard.obj trayguard.obj netguard.obj lms_agent.obj lms_guard.obj lms_notify.obj lms_studentcfg.obj lms_rich.obj lms_img.obj window.obj main.obj"
+set "TEACHER= lms_teacher.obj lms_teachui.obj lms_roster.obj lms_inflate.obj lms_zip.obj lms_xlsx.obj lms_db.obj lms_update.obj lms_teachrich.obj lms_rich.obj lms_img.obj sqlite3.obj teacher_main.obj"
 
 if defined RC_EXE (
   "%LINK_EXE%" %LFLAGS% /LIBPATH:"%SDKLIB%" /LIBPATH:"%SDKROOT%\Lib\%SDKVER%\ucrt\x64" ^

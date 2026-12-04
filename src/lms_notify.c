@@ -9,6 +9,10 @@
 
 #include "lms_notify.h"
 #include "lms_agent.h"
+#include "lms_rich.h"
+#include <commctrl.h>
+#include <richedit.h>
+#include "lms_img.h"
 #include "lms_net.h"
 #include "util.h"
 
@@ -43,6 +47,7 @@ static HPEN   s_penAccent;
 
 static HWND s_layer;
 static HWND s_card;
+static int   s_cardH = MSG_CARD_H;
 static unsigned s_msgId;
 static unsigned s_msgSession;   /* 教师端会话号，与 id 一起唯一定位一条消息 */
 static bool s_msgNeedAck;
@@ -166,6 +171,158 @@ static LRESULT CALLBACK LayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 /* 消息卡片                                                            */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* 富文本正文与图片区                                                  */
+/* ------------------------------------------------------------------ */
+
+#define IDC_CARD_IMG   3005
+
+static HMODULE s_richDll;
+
+/* RichEdit 的窗口类：Vista 起的系统自带 Msftedit.dll。
+   跟教师端用同一个类，RTF 才不会在两端跑出两种排版。 */
+#define RICH_CLASS L"RICHEDIT50W"
+
+static bool rich_ok(void) {
+    if (s_richDll) return true;
+    s_richDll = LoadLibraryW(L"Msftedit.dll");
+    return s_richDll != NULL;
+}
+
+/* EM_STREAMIN 的输入回调：把 RTF 内容分段喂给控件。
+   cookie 只有 32 位存不下指针，源缓冲放全局变量。
+   回调是 4 个参数，pcb 必须回填本次读入的字节数——不填 RichEdit 认为读到
+   0 字节，整段 RTF 进不去，卡片上就是空白。 */
+static char*   s_rtfSrc;
+static size_t  s_rtfSrcLen;
+static size_t  s_rtfSrcOff;
+
+static DWORD CALLBACK rtf_in_cb(DWORD_PTR cookie, BYTE* buf, LONG cb, LONG* pcb) {
+    (void)cookie;
+    *pcb = 0;
+    if (!buf || cb <= 0 || !s_rtfSrc) return 0;
+    size_t left = s_rtfSrcLen - s_rtfSrcOff;
+    if (left == 0) return 0;           /* 读完了，pcb=0 表示流结束 */
+    size_t n = (left < (size_t)cb) ? left : (size_t)cb;
+    memcpy(buf, s_rtfSrc + s_rtfSrcOff, n);
+    s_rtfSrcOff += n;
+    *pcb = (LONG)n;
+    return 0;                          /* 0 = NOERROR */
+}
+
+static HWND rich_body_create(HWND parent, int id, int x, int y, int w, int h) {
+    if (!rich_ok()) return NULL;
+    HWND r = CreateWindowExW(WS_EX_CLIENTEDGE, RICH_CLASS, L"",
+                             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE,
+                             x, y, w, h, parent, (HMENU)(INT_PTR)id,
+                             GetModuleHandleW(NULL), NULL);
+    if (!r) return NULL;
+    SendMessageW(r, EM_SETBKGNDCOLOR, 0, (LPARAM)RGB(255, 255, 255));
+    SendMessageW(r, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 4);
+    /* RichEdit 默认不插入 OLE 对象（ECOOBJECT 没开），粘进来的 Word 内容
+       只会变成纯文本和 RTF 格式，不用再额外关。 */
+    SendMessageW(r, EM_SETUNDOLIMIT, 0, 0);
+    return r;
+}
+
+static bool rich_load_rtf(HWND h, const char* rtf, int len) {
+    if (!h || !rtf || len <= 0) return false;
+    s_rtfSrc = (char*)rtf;
+    s_rtfSrcLen = (size_t)len;
+    s_rtfSrcOff = 0;
+
+    EDITSTREAM es;
+    ZeroMemory(&es, sizeof(es));
+    es.dwCookie = 0;
+    es.pfnCallback = rtf_in_cb;
+    es.dwError = 0;
+    SendMessageW(h, EM_STREAMIN, (WPARAM)(SF_RTF | SF_UNICODE), (LPARAM)&es);
+    if (es.dwError)
+        LOG_WARN("lms-ui: streamin failed, dwError=%lu, rtf=%d bytes",
+                 (unsigned long)es.dwError, len);
+
+    s_rtfSrc = NULL;
+    s_rtfSrcLen = 0;
+    s_rtfSrcOff = 0;
+    return es.dwError == 0;
+}
+
+/* 图片区：每行 3 张，缩略图 88x64 */
+#define IMG_COLS   3
+#define IMG_TH_W   88
+#define IMG_TH_H   64
+#define IMG_GAP    6
+
+static int rich_img_rows(const lms_rich_payload_t* p) {
+    if (!p || p->img_n <= 0) return 0;
+    return (p->img_n + IMG_COLS - 1) / IMG_COLS;
+}
+
+static int rich_img_height(const lms_rich_payload_t* p) {
+    int rows = rich_img_rows(p);
+    if (rows <= 0) return 0;
+    return rows * (IMG_TH_H + IMG_GAP) + IMG_GAP;
+}
+
+/* 图片区控件：自绘缩略图 */
+typedef struct {
+    lms_rich_payload_t* pay;
+} imgbar_ctx_t;
+
+static LRESULT CALLBACK ImgBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                    UINT_PTR id, DWORD_PTR ref) {
+    if (msg == WM_PAINT) {
+        imgbar_ctx_t* c = (imgbar_ctx_t*)ref;
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        HBRUSH br = CreateSolidBrush(RGB(248, 250, 252));
+        FillRect(dc, &rc, br);
+        DeleteObject(br);
+
+        if (c && c->pay) {
+            for (int i = 0; i < c->pay->img_n; i++) {
+                int r = i / IMG_COLS, col = i % IMG_COLS;
+                int x = IMG_GAP + col * (IMG_TH_W + IMG_GAP);
+                int y = IMG_GAP + r * (IMG_TH_H + IMG_GAP);
+                RECT cell = { x, y, x + IMG_TH_W, y + IMG_TH_H };
+                HBRUSH w = CreateSolidBrush(RGB(255, 255, 255));
+                FillRect(dc, &cell, w);
+                DeleteObject(w);
+                HPEN pen = CreatePen(PS_SOLID, 1, RGB(209, 213, 219));
+                HGDIOBJ op = SelectObject(dc, pen);
+                HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                Rectangle(dc, cell.left, cell.top, cell.right, cell.bottom);
+                SelectObject(dc, ob);
+                SelectObject(dc, op);
+                DeleteObject(pen);
+
+                RECT inner = cell;
+                InflateRect(&inner, -2, -2);
+                lms_img_draw_thumb(dc, &c->pay->img[i], inner);
+            }
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+static HWND rich_img_create(HWND parent, int id, int x, int y, int w, int h,
+                             lms_rich_payload_t* pay) {
+    HWND s = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                             x, y, w, h, parent, (HMENU)(INT_PTR)id,
+                             GetModuleHandleW(NULL), NULL);
+    if (!s) return NULL;
+    imgbar_ctx_t* c = (imgbar_ctx_t*)malloc(sizeof(imgbar_ctx_t));
+    if (!c) return s;
+    c->pay = pay;
+    SetWindowSubclass(s, ImgBarProc, 1, (DWORD_PTR)c);
+    return s;
+}
+
 static void close_msg_card(void);
 
 static void confirm_current(void) {
@@ -218,7 +375,7 @@ static void close_msg_card(void) {
 static int msg_card_top(void) {
     RECT work;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    int y = work.bottom - MSG_CARD_H - 16;
+    int y = work.bottom - s_cardH - 16;
     if (s_pinActive) y -= s_pinH + 8;
     if (y < work.top) y = work.top;
     return y;
@@ -241,11 +398,17 @@ static void show_pin(lms_ui_msg_t* m) {
     u2w(m->title[0] ? m->title : "教师消息", wt, (int)(sizeof(wt) / sizeof(wt[0])));
     u2w(m->body, wb, (int)(sizeof(wb) / sizeof(wb[0])));
 
+    lms_rich_payload_t* pay = (lms_rich_payload_t*)m->rich;
+    int imgH = rich_img_height(pay);
+
     /* 常驻消息要一直挂着，正文不能像一次消息那样被裁掉：
-       先按可用宽度量出需要多高，再把卡片拉长（上限 400px）。 */
+       先按可用宽度量出需要多高，再把卡片拉长（上限 400px）。
+       富文本正文高度固定（多出来的在 RichEdit 里滚动），下面再接图片区。 */
     int bodyW = MSG_CARD_W - 40;
     int bodyH = 0;
-    {
+    if (pay) {
+        bodyH = 140;
+    } else {
         HDC dc = GetDC(NULL);
         HGDIOBJ of = SelectObject(dc, s_fBody);
         RECT rc = { 0, 0, bodyW, 0 };
@@ -257,7 +420,7 @@ static void show_pin(lms_ui_msg_t* m) {
     if (bodyH < 40) bodyH = 40;
     if (bodyH > 400) bodyH = 400;
 
-    int cardH = 48 + bodyH + 44;      /* 标题区 + 正文 + 页脚 */
+    int cardH = 48 + bodyH + imgH + 44;      /* 标题区 + 正文 + 图片 + 页脚 */
     s_pinH = cardH;
 
     s_pinActive = true;
@@ -280,9 +443,20 @@ static void show_pin(lms_ui_msg_t* m) {
     HWND hTitle = CreateWindowExW(0, L"STATIC", wt,
         WS_CHILD | WS_VISIBLE | SS_LEFT,
         20, 16, bodyW, 26, s_pin, (HMENU)(INT_PTR)IDC_CARD_TITLE, s_hInst, NULL);
-    HWND hBody = CreateWindowExW(0, L"STATIC", wb,
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
-        20, 48, bodyW, bodyH, s_pin, (HMENU)(INT_PTR)IDC_CARD_BODY, s_hInst, NULL);
+    HWND hBody;
+    if (pay) {
+        hBody = rich_body_create(s_pin, IDC_CARD_BODY, 20, 48, bodyW, bodyH);
+        if (hBody) {
+            SendMessageW(hBody, WM_SETFONT, (WPARAM)s_fBody, TRUE);
+            rich_load_rtf(hBody, pay->rtf, pay->rtf_len);
+        }
+    } else {
+        hBody = CreateWindowExW(0, L"STATIC", wb,
+            WS_CHILD | WS_VISIBLE | SS_LEFT,
+            20, 48, bodyW, bodyH, s_pin, (HMENU)(INT_PTR)IDC_CARD_BODY, s_hInst, NULL);
+    }
+    if (pay && imgH > 0)
+        rich_img_create(s_pin, IDC_CARD_IMG, 20, 48 + bodyH + 4, bodyW, imgH, pay);
     HWND hFoot = CreateWindowExW(0, L"STATIC", L"来自教师机 · 常驻消息",
         WS_CHILD | WS_VISIBLE | SS_LEFT,
         20, cardH - 36, 300, 20, s_pin, (HMENU)(INT_PTR)IDC_CARD_FOOT, s_hInst, NULL);
@@ -333,6 +507,11 @@ static void show_message(lms_ui_msg_t* m) {
     s_msgSession = m->session;
     s_msgNeedAck = m->need_ack != 0;
 
+    lms_rich_payload_t* pay = (lms_rich_payload_t*)m->rich;
+    int imgH = rich_img_height(pay);
+    int bodyH = pay ? 140 : 104;
+    s_cardH = MSG_CARD_H + imgH;
+
     /* 只有"需要确认"的消息才铺全屏遮罩；普通通知不该挡住学生操作 */
     if (s_msgNeedAck) s_layer = create_layer(false);
 
@@ -344,7 +523,7 @@ static void show_message(lms_ui_msg_t* m) {
 
     s_card = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                              L"LMSNotifyCard", L"", WS_POPUP,
-                             x, y, MSG_CARD_W, MSG_CARD_H,
+                             x, y, MSG_CARD_W, s_cardH,
                              NULL, NULL, s_hInst, NULL);
     if (!s_card) { close_msg_card(); return; }
 
@@ -360,12 +539,23 @@ static void show_message(lms_ui_msg_t* m) {
     HWND hTitle = CreateWindowExW(0, L"STATIC", wt,
         WS_CHILD | WS_VISIBLE | SS_LEFT,
         20, 16, MSG_CARD_W - 40, 26, s_card, (HMENU)(INT_PTR)IDC_CARD_TITLE, s_hInst, NULL);
-    HWND hBody = CreateWindowExW(0, L"STATIC", wb,
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
-        20, 48, MSG_CARD_W - 40, 104, s_card, (HMENU)(INT_PTR)IDC_CARD_BODY, s_hInst, NULL);
+    HWND hBody;
+    if (pay) {
+        hBody = rich_body_create(s_card, IDC_CARD_BODY, 20, 48, MSG_CARD_W - 40, bodyH);
+        if (hBody) {
+            SendMessageW(hBody, WM_SETFONT, (WPARAM)s_fBody, TRUE);
+            rich_load_rtf(hBody, pay->rtf, pay->rtf_len);
+        }
+    } else {
+        hBody = CreateWindowExW(0, L"STATIC", wb,
+            WS_CHILD | WS_VISIBLE | SS_LEFT,
+            20, 48, MSG_CARD_W - 40, bodyH, s_card, (HMENU)(INT_PTR)IDC_CARD_BODY, s_hInst, NULL);
+    }
+    if (pay && imgH > 0)
+        rich_img_create(s_card, IDC_CARD_IMG, 20, 48 + bodyH + 4, MSG_CARD_W - 40, imgH, pay);
     HWND hFoot = CreateWindowExW(0, L"STATIC", wf,
         WS_CHILD | WS_VISIBLE | SS_LEFT,
-        20, MSG_CARD_H - 46, 240, 20, s_card, (HMENU)(INT_PTR)IDC_CARD_FOOT, s_hInst, NULL);
+        20, s_cardH - 46, 240, 20, s_card, (HMENU)(INT_PTR)IDC_CARD_FOOT, s_hInst, NULL);
 
     SendMessageW(hTitle, WM_SETFONT, (WPARAM)s_fTitle, TRUE);
     SendMessageW(hBody, WM_SETFONT, (WPARAM)s_fBody, TRUE);
@@ -374,7 +564,7 @@ static void show_message(lms_ui_msg_t* m) {
     if (s_msgNeedAck) {
         HWND btn = CreateWindowExW(0, L"BUTTON", L"确  认",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            MSG_CARD_W - 116, MSG_CARD_H - 54, 96, 30,
+            MSG_CARD_W - 116, s_cardH - 54, 96, 30,
             s_card, (HMENU)(INT_PTR)IDC_CARD_BTN, s_hInst, NULL);
         SendMessageW(btn, WM_SETFONT, (WPARAM)s_fBody, TRUE);
     } else {
@@ -711,6 +901,10 @@ void lms_ui_handle(lms_ui_msg_t* m) {
         break;
     }
 
+    if (m->rich) {
+        lms_rich_free((lms_rich_payload_t*)m->rich);
+        m->rich = NULL;
+    }
     free(m);
 }
 

@@ -45,6 +45,16 @@
    单独一个类型：老学生端不认识就直接丢弃，不会误当成一次消息弹确认框。 */
 #define LMS_T_MSG_PIN        "MSG_PIN"
 #define LMS_T_MSG_CLEAR      "MSG_CLEAR"
+/* ---- 富文本消息 ----
+   正文是 RTF（ASCII），图片是独立附件的 PNG，两者都按块拉取。
+   单独一套帧类型：老学生端不认识会直接丢弃，不会把半截 RTF 当纯文本弹出来。
+   分块沿用 UPD_ACK 的 stop-and-wait：教师端一次只推一块，学生端收完回
+   MSG_RICH_ACK 请求下一块，绕开 peer_enqueue 的 256KB 清空。 */
+#define LMS_T_MSG_RICH_BEGIN "MSG_RICH_BEGIN"   /* id/s/rtf_len/img_n/total */
+#define LMS_T_MSG_RICH_CHUNK "MSG_RICH_CHUNK"   /* seq/seg/idx/data(base64) */
+#define LMS_T_MSG_RICH_ACK   "MSG_RICH_ACK"     /* 已收下 seq，请求 seq+1 */
+#define LMS_T_MSG_RICH_END   "MSG_RICH_END"
+#define LMS_T_MSG_RICH_ABORT "MSG_RICH_ABORT"
 #define LMS_T_CFG_SET        "CFG_SET"
 #define LMS_T_GUARD_SET      "GUARD_SET"
 #define LMS_T_CHECKIN_START  "CHECKIN_START"
@@ -109,12 +119,11 @@
 #define LMS_MS_REVOKE_PENDING 4   /* 撤回帧已发，等学生回执 */
 #define LMS_MS_REVOKE_TIMEOUT 5   /* 撤回发了但学生没回执，可能仍在显示 */
 
-/* 教师端一条发送记录的状态 */
+/* 教师端一条发送记录的状态。撤回不设时限：只要记录还在就能撤。 */
 #define LMS_REC_LIVE     0   /* 已下发，可撤回 */
 #define LMS_REC_REVOKING 1   /* 撤回中，部分目标还没回执 */
 #define LMS_REC_REVOKED  2   /* 撤回完成（含离线目标） */
 #define LMS_REC_CLOSED   3   /* 全部目标已确认，撤回无意义 */
-#define LMS_REC_EXPIRED  4   /* 超出可撤回窗口 */
 
 /* 能力协商：HELLO 里 cap=<逗号分隔>，缺省视为老客户端。
    只有两端都声明 msgrecall 时撤回才保证生效，否则教师端只标"未确认"。
@@ -122,6 +131,14 @@
 #define LMS_CAP_RECALL       "msgrecall"
 #define LMS_CAP_UPDATE       "update"
 #define LMS_CAP_REBOOT_OS    "rebootos"   /* 能执行整机重启（1.0.8 起） */
+#define LMS_CAP_RICHMSG      "richmsg"    /* 能收 MSG_RICH_*（富文本+图片） */
+
+/* 富文本消息的规格上限。超过在教师端发送前就拦下，不发出去。
+   图片不进正文流：卡片宽 400，图文混排会把图挤成一条缝；独立缩略图区
+   在教室投影下更可读，也避开 RichEdit 4.1 没有 EM_INSERTIMAGE 的限制。 */
+#define LMS_MAX_MSG_IMG      6
+#define LMS_MAX_RTF          (192 * 1024)
+#define LMS_MAX_IMG_BYTES    (512 * 1024)
 
 typedef enum {
     LMS_UI_MSG = 1,
@@ -151,6 +168,10 @@ typedef struct {
     char name[32];
     char sid[32];
     char data[LMS_MAX_UI_DATA];   /* CFG_SET / GUARD_SET 原始 payload */
+    /* 富文本载荷（lms_rich_payload_t*）。普通消息为 NULL。
+       用 void* 而不是结构体：载荷含 6 张图片指针，塞进来这个结构体会从
+       8KB 涨到 8KB+，而它每次都是 calloc 后 PostMessage 跨线程传的。 */
+    void* rich;
 } lms_ui_msg_t;
 
 #endif /* LMS_PROTO_H */

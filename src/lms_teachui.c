@@ -11,6 +11,9 @@
 
 #include "lms_teachui.h"
 #include "lms_teacher.h"
+#include "lms_teachrich.h"
+#include "lms_rich.h"
+#include "lms_img.h"
 #include "lms_update.h"
 #include "version.h"
 #include "lms_net.h"
@@ -96,6 +99,10 @@ static const int k_stuColW[5]  = { 140, 120, 120, 140, 100 };
 
 static HWND s_hwnd;
 static HWND s_list;
+/* 富文本编辑器：正文 RichEdit、工具条、图片条 */
+static bool  s_richOk;
+static HWND  s_msgBody;
+static HWND  s_msgBar;
 static HWND s_stat;
 static int   s_msgGroup = -1;
 static HWND s_msgStat;
@@ -532,6 +539,20 @@ static int btn_kind(HWND h) {
 static void draw_button(const DRAWITEMSTRUCT* d) {
     HDC dc = d->hDC;
     RECT rc = d->rcItem;
+    /* 控件刚被 MoveWindow 搬走时，系统仍可能按旧矩形发一次绘制，
+       照旧坐标画就会在按钮原来的位置留下"半个蓝色按钮"——拖拽窗口宽度时
+       最明显。这里以 DC 所属窗口为准重新定位：坐标对不上就以控件实际位置
+       为准，保证画出来的东西永远贴在按钮上。 */
+    {
+        HWND target = WindowFromDC(dc);
+        if (!target) target = GetParent(d->hwndItem);
+        if (target) {
+            RECT wr;
+            GetWindowRect(d->hwndItem, &wr);
+            MapWindowPoints(NULL, target, (POINT*)&wr, 2);
+            if (wr.right > wr.left && wr.bottom > wr.top) rc = wr;
+        }
+    }
     bool dis = (d->itemState & ODS_DISABLED) != 0;
     bool press = (d->itemState & ODS_SELECTED) != 0;
     bool focus = (d->itemState & ODS_FOCUS) != 0;
@@ -1385,9 +1406,6 @@ static void refresh_msg_stat(void) {
                        mi.done, mi.total, mi.timeout);
         else
             _snwprintf(w, 256, L"已撤回 %d/%d 台", mi.done, mi.total);
-        break;
-    case LMS_REC_EXPIRED:
-        _snwprintf(w, 256, L"最近一条已超过 10 分钟，不可撤回");
         break;
     case LMS_REC_CLOSED:
         _snwprintf(w, 256, L"%d 台已全部确认，卡片已关闭", mi.total);
@@ -2745,12 +2763,7 @@ static void attend_detail_open(void) {
 static void send_message(bool all) {
     char title[LMS_MAX_TITLE] = "", body[LMS_MAX_BODY] = "";
     get_text_utf8(s_hwnd, IDC_LMS_MSG_TITLE, title, sizeof(title));
-    get_text_utf8(s_hwnd, IDC_LMS_MSG_BODY, body, sizeof(body));
     if (!title[0]) strcpy(title, "教师消息");
-    if (!body[0]) {
-        MessageBoxW(s_hwnd, L"消息内容不能为空。", L"提示", MB_ICONINFORMATION);
-        return;
-    }
 
     char ips[256][46];
     int nip = 0;
@@ -2768,6 +2781,83 @@ static void send_message(bool all) {
 
     bool sticky = checked(s_hwnd, IDC_LMS_MSG_PIN);
     bool ack = sticky ? false : checked(s_hwnd, IDC_LMS_MSG_ACK);
+
+    /* 富文本路径：导出 RTF + 附图。纯文本路径沿用老逻辑。 */
+    if (s_richOk && s_msgBody) {
+        char* rtf = NULL;
+        int rtfLen = 0;
+        char err[192] = "";
+        if (lms_teachrich_export(s_msgBody, &rtf, &rtfLen, err, sizeof(err)) != 0) {
+            MessageBoxW(s_hwnd, err[0] ? err : L"消息内容不能为空。",
+                        L"提示", MB_ICONINFORMATION);
+            free(rtf);
+            return;
+        }
+
+        /* 危险组剥离：OLE 对象、内嵌图片域这类东西学生端不该执行。
+           发现就直接拒发整条，不做"剥掉可疑部分再发"——半截 RTF 更危险。 */
+        char* clean = NULL;
+        int cleanLen = 0;
+        if (lms_rich_sanitize(rtf, rtfLen, &clean, &cleanLen) != 0) {
+            LOG_WARN("lms-rich: sanitize rejected the rtf (dangerous groups)");
+            free(rtf);
+            MessageBoxW(s_hwnd,
+                L"正文里含有不支持的内嵌对象（OLE/图片域）。\n请改成纯文本，或把图粘到下面的图片区。",
+                L"提示", MB_ICONWARNING);
+            return;
+        }
+        free(rtf);
+
+        /* 降级用的纯文本（有不支持富文本的老客户端时用） */
+        char plain[LMS_MAX_BODY] = "";
+        lms_rich_to_plain(clean, cleanLen, plain, sizeof(plain));
+
+        lms_teacher_rich_t rich;
+        ZeroMemory(&rich, sizeof(rich));
+        rich.rtf = clean;
+        rich.rtf_len = cleanLen;
+        rich.img_n = lms_teachrich_img_count();
+        if (rich.img_n > LMS_MAX_MSG_IMG) rich.img_n = LMS_MAX_MSG_IMG;
+        for (int i = 0; i < rich.img_n; i++) {
+            lms_img_t img;
+            if (lms_teachrich_img_get(i, &img) != 0) continue;
+            rich.img[i].png = img.png;
+            rich.img[i].len = img.len;
+            rich.img[i].w = img.w;
+            rich.img[i].h = img.h;
+        }
+
+        int n = lms_teacher_send_rich(ipp, nip, all, title, &rich, plain, ack, sticky);
+
+        /* send_rich 内部已经深拷贝，这里可以立刻释放 */
+        for (int i = 0; i < rich.img_n; i++)
+            if (rich.img[i].png) free((void*)rich.img[i].png);
+        free(clean);
+
+        if (n <= 0) {
+            MessageBoxW(s_hwnd, L"没有在线学生收到这条消息，请检查目标是否在线。",
+                        L"提示", MB_ICONINFORMATION);
+            return;
+        }
+        int degraded = lms_teacher_rich_degraded();
+        if (degraded > 0) {
+            WCHAR w[128];
+            _snwprintf(w, 128, L"%d 台客户端不支持富文本，已改发纯文本。", degraded);
+            w[127] = 0;
+            SetWindowTextW(s_msgStat, w);
+        }
+        /* 发成功了才清空：失败时内容留着，老师改一下就能重发 */
+        lms_teachrich_reset();
+        SetWindowTextW(s_msgBody, L"");
+        refresh_msg_stat();
+        return;
+    }
+
+    get_text_utf8(s_hwnd, IDC_LMS_MSG_BODY, body, sizeof(body));
+    if (!body[0]) {
+        MessageBoxW(s_hwnd, L"消息内容不能为空。", L"提示", MB_ICONINFORMATION);
+        return;
+    }
     int n = lms_teacher_send_msg(ipp, nip, all, title, body, ack, sticky);
     if (n <= 0) {
         MessageBoxW(s_hwnd, L"没有在线学生收到这条消息，请检查目标是否在线。",
@@ -2781,8 +2871,7 @@ static void send_message(bool all) {
 static void recall_message(void) {
     lms_msg_info_t mi;
 
-    /* 有常驻消息时，「撤回」优先撤它：它才是屏幕上一直挂着的那条。
-       常驻消息没有 10 分钟限制，挂多久都能撤。 */
+    /* 有常驻消息时，「撤回」优先撤它：它才是屏幕上一直挂着的那条。 */
     if (lms_teacher_pin_active()) {
         if (MessageBoxW(s_hwnd,
                 L"撤回常驻消息？\n\n学生端右下角一直显示的那张卡片会立刻消失。",
@@ -2801,11 +2890,6 @@ static void recall_message(void) {
 
     if (!lms_teacher_last_msg(&mi)) {
         MessageBoxW(s_hwnd, L"没有可撤回的消息。", L"提示", MB_ICONINFORMATION);
-        return;
-    }
-    if (mi.state == LMS_REC_EXPIRED) {
-        MessageBoxW(s_hwnd, L"最近一条消息已超过 10 分钟，不能撤回了。",
-                    L"提示", MB_ICONINFORMATION);
         return;
     }
     if (mi.state == LMS_REC_CLOSED) {
@@ -2857,7 +2941,29 @@ static LRESULT CALLBACK PageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
-        paint_cards(hwnd, dc);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        /* 双缓冲：拖拽窗口尺寸时整页要跟着重画，直接往屏幕 DC 上画会闪。
+           只 BitBlt 无效区，别整窗拷贝。 */
+        HDC mem = CreateCompatibleDC(dc);
+        if (mem) {
+            HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            if (bmp) {
+                HGDIOBJ old = SelectObject(mem, bmp);
+                paint_cards(hwnd, mem);
+                BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top,
+                       ps.rcPaint.right - ps.rcPaint.left,
+                       ps.rcPaint.bottom - ps.rcPaint.top,
+                       mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+                SelectObject(mem, old);
+                DeleteObject(bmp);
+            } else {
+                paint_cards(hwnd, dc);
+            }
+            DeleteDC(mem);
+        } else {
+            paint_cards(hwnd, dc);
+        }
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -2926,7 +3032,10 @@ static void layout_att(void) {
     int midH = bottomY - gap - listTop;
     if (midH < S(200)) midH = S(200);
 
-    int msgW = S(320);
+    /* 消息面板 460：正文要放富文本编辑框和格式工具条，320 摆不下。
+       列表宽度跟着缩，所以最小窗口宽度同步提到 1100（见 WM_GETMINMAXINFO），
+       否则 960 宽下列表只剩 452px、十列全挤在一起。 */
+    int msgW = S(460);
     int msgX = W - m - msgW;
     int listW = msgX - gap - m;
     if (listW < S(240)) listW = S(240);
@@ -2942,16 +3051,34 @@ static void layout_att(void) {
     int cx = msgX + S(16), cw = msgW - S(32);
     MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_TITLE_LBL), cx, listTop + S(44), S(36), S(20), TRUE);
     MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_TITLE), cx + S(40), listTop + S(40), cw - S(40), S(28), TRUE);
-    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_BODY_LBL), cx, listTop + S(80), S(36), S(20), TRUE);
+    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_BODY_LBL), cx, listTop + S(76), S(36), S(20), TRUE);
+
+    /* 格式工具条与「正文」标签同一行，排在标签右边 */
+    int tbX = cx + S(44), tbY = listTop + S(72);
+    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_RICH_B),     tbX, tbY, S(26), S(24), TRUE); tbX += S(30);
+    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_RICH_I),     tbX, tbY, S(26), S(24), TRUE); tbX += S(30);
+    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_RICH_U),     tbX, tbY, S(26), S(24), TRUE); tbX += S(30);
+    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_RICH_BIG),   tbX, tbY, S(26), S(24), TRUE); tbX += S(30);
+    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_RICH_SMALL), tbX, tbY, S(26), S(24), TRUE); tbX += S(30);
+    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_RICH_COLOR), tbX, tbY, S(40), S(24), TRUE); tbX += S(44);
+    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_RICH_BULLET),tbX, tbY, S(26), S(24), TRUE);
 
     int ackY = listTop + midH - S(84) - S(26);
     int typeY = ackY - S(26);
-    int bodyTop = listTop + S(100);
-    int bodyH = typeY - S(10) - bodyTop;
+    int bodyTop = listTop + S(106);
+    /* 图片条有图时才占高度，正文相应让出那一段 */
+    int barH = s_richOk ? lms_teachrich_bar_height() : 0;
+    int bodyH = typeY - S(10) - bodyTop - (barH > 0 ? barH + S(4) : 0);
     if (bodyH < S(60)) bodyH = S(60);
-    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_BODY), cx, bodyTop, cw, bodyH, TRUE);
+    MoveWindow(GetDlgItem(s_pageAtt, s_richOk ? IDC_LMS_RICH_BODY : IDC_LMS_MSG_BODY),
+               cx, bodyTop, cw, bodyH, TRUE);
+    if (s_msgBar)
+        MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_RICH_BAR),
+                   cx, bodyTop + bodyH + S(4), cw, barH, TRUE);
     MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_ONCE), cx, typeY, S(92), S(22), TRUE);
-    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_PIN), cx + S(96), typeY, S(120), S(22), TRUE);
+    /* 常驻消息单选项的文案是"常驻消息（不拦人）"，460 面板下给足 160，
+       免得跟着面板加宽反而被裁掉尾巴。 */
+    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_PIN), cx + S(96), typeY, S(160), S(22), TRUE);
     MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_ACK), cx, ackY, cw, S(22), TRUE);
 
     /* 三个按钮等分：发给选中 / 全体广播 / 撤回。
@@ -3007,31 +3134,50 @@ static void build_att(HWND page) {
         ListView_InsertColumn(s_list, i, &c);
     }
 
-    s_msgGroup = mk_group(page, 0, L"消息推送", 800, 62, 320, 380);
-    mk_label(page, IDC_LMS_MSG_TITLE_LBL, L"标题", 816, 106, 36, 20);
-    HWND hTitle = mk_edit(page, IDC_LMS_MSG_TITLE, 856, 102, 248, 28, 0);
-    mk_label(page, IDC_LMS_MSG_BODY_LBL, L"正文", 816, 142, 36, 20);
-    HWND hBody = mk_edit(page, IDC_LMS_MSG_BODY, 816, 162, 288, 200,
-                         ES_MULTILINE | ES_WANTRETURN | WS_VSCROLL);
-    /* 缓冲区是按字节算的（LMS_MAX_TITLE=96 / LMS_MAX_BODY=1800），输入框限制
-       按字符算。不设限的话，超长中文会让 w2u 转换失败：标题静默变"教师消息"，
-       正文弹"内容不能为空"，用户完全看不出是长度问题。30/590 个汉字正好落在
-       缓冲区容量内，留出余量。 */
+    /* 建窗时的坐标按 1100 宽窗口摆一遍，只为首帧不错位；
+       真正的定位由 layout_att() 按实际窗口尺寸重算。 */
+    s_msgGroup = mk_group(page, 0, L"消息推送", 624, 62, 460, 380);
+    mk_label(page, IDC_LMS_MSG_TITLE_LBL, L"标题", 640, 106, 36, 20);
+    HWND hTitle = mk_edit(page, IDC_LMS_MSG_TITLE, 680, 102, 388, 28, 0);
+    mk_label(page, IDC_LMS_MSG_BODY_LBL, L"正文", 640, 138, 36, 20);
+
+    /* 正文优先用 RichEdit（能加粗变色、带图片）。这台机器上没有富文本
+       组件时退回普通 EDIT，功能不受影响，只是没有格式。 */
+    s_richOk = lms_teachrich_init();
+    HWND hBody = NULL;
+    if (s_richOk) {
+        hBody = lms_teachrich_create_body(page, IDC_LMS_RICH_BODY, 640, 168, 428, 190);
+        if (!hBody) s_richOk = false;
+    }
+    if (!s_richOk) {
+        hBody = mk_edit(page, IDC_LMS_MSG_BODY, 640, 168, 428, 190,
+                        ES_MULTILINE | ES_WANTRETURN | WS_VSCROLL);
+        /* 缓冲区是按字节算的（LMS_MAX_TITLE=96 / LMS_MAX_BODY=1800），输入框限制
+           按字符算。不设限的话，超长中文会让 w2u 转换失败：标题静默变"教师消息"，
+           正文弹"内容不能为空"，用户完全看不出是长度问题。30/590 个汉字正好落在
+           缓冲区容量内，留出余量。 */
+        SendMessageW(hBody, EM_SETLIMITTEXT, 590, 0);
+    }
+    s_msgBody = hBody;
     SendMessageW(hTitle, EM_SETLIMITTEXT, 30, 0);
-    SendMessageW(hBody, EM_SETLIMITTEXT, 590, 0);
-    HWND ack = mk_check(page, IDC_LMS_MSG_ACK, L"需要学生点「确认」才放行", 816, 380, 288, 22);
+    if (s_richOk) {
+        lms_teachrich_attach(hBody);
+        lms_teachrich_create_toolbar(page, 690, 136, 24);
+        s_msgBar = lms_teachrich_create_bar(page, IDC_LMS_RICH_BAR, 640, 362, 428, 52);
+    }
+    HWND ack = mk_check(page, IDC_LMS_MSG_ACK, L"需要学生点「确认」才放行", 640, 380, 428, 22);
     SendMessageW(ack, BM_SETCHECK, BST_CHECKED, 0);
     /* 消息类型：一次消息走原来的确认/自动关闭；常驻消息不拦人、不确认，
        右下角一直挂着，直到老师点撤回。默认一次消息。 */
-    HWND rOnce = mk_radio(page, IDC_LMS_MSG_ONCE, L"一次消息", 816, 354, 92, 22);
-    mk_radio(page, IDC_LMS_MSG_PIN, L"常驻消息（不拦人）", 912, 354, 190, 22);
+    HWND rOnce = mk_radio(page, IDC_LMS_MSG_ONCE, L"一次消息", 640, 354, 92, 22);
+    mk_radio(page, IDC_LMS_MSG_PIN, L"常驻消息（不拦人）", 736, 354, 160, 22);
     SendMessageW(rOnce, BM_SETCHECK, BST_CHECKED, 0);
     /* 三个按钮等宽一行：撤回只作用于最近一条发送，位置放在发送旁边，
        避免老师发错后还要去别处找。 */
-    mk_button_kind(page, IDC_LMS_BTN_SEND_SEL, L"发给选中", 816, 410, 92, 32, BTN_PRIMARY);
-    mk_button(page, IDC_LMS_BTN_SEND_ALL, L"全体广播", 916, 410, 92, 32);
-    mk_button(page, IDC_LMS_BTN_RECALL, L"撤回", 1016, 410, 92, 32);
-    s_msgStat = mk_label_ex(page, IDC_LMS_MSG_STAT, L"未发送消息", 816, 446, 288, 16, 3);
+    mk_button_kind(page, IDC_LMS_BTN_SEND_SEL, L"发给选中", 640, 410, 136, 32, BTN_PRIMARY);
+    mk_button(page, IDC_LMS_BTN_SEND_ALL, L"全体广播", 784, 410, 136, 32);
+    mk_button(page, IDC_LMS_BTN_RECALL, L"撤回", 928, 410, 136, 32);
+    s_msgStat = mk_label_ex(page, IDC_LMS_MSG_STAT, L"未发送消息", 640, 446, 428, 16, 3);
 
     s_attGroup = mk_group(page, 0, L"课堂签到", 16, 508, 1040, 196);
     mk_label(page, IDC_LMS_CLS_LBL, L"班级", 32, 558, 32, 20);
@@ -4647,6 +4793,16 @@ static LRESULT CALLBACK TeachProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         layout_stu();
         layout_upd();
         layout_sys();
+        /* MoveWindow 把子控件搬走后，父窗口被腾出的那块区域不会自动重绘。
+           拖拽窗口尺寸时，旧按钮的像素就留在新按钮旁边（表现为一条竖块或
+           半截按钮）。这里把当前可见页立即重刷，双缓冲下不会闪。 */
+        {
+            HWND pages[LMS_TABS] = { s_pageAtt, s_pageStu, s_pageUpd, s_pageSys };
+            for (int i = 0; i < LMS_TABS; i++)
+                if (pages[i] && IsWindowVisible(pages[i]))
+                    RedrawWindow(pages[i], NULL, NULL,
+                                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
         return 0;
 
     case WM_NOTIFY: {
@@ -4704,8 +4860,11 @@ static LRESULT CALLBACK TeachProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mm = (MINMAXINFO*)lp;
-        mm->ptMinTrackSize.x = S(960);
-        mm->ptMinTrackSize.y = S(660);
+        /* 消息面板占 460，列表还得留出 592 才够十列。960 宽下列表只剩 452，
+           表头会全被截断，所以最小宽度跟着面板一起涨。 */
+        mm->ptMinTrackSize.x = S(1100);
+        /* 正文区要放下工具条、正文和图片条，660 不够，最小高度提到 760 */
+        mm->ptMinTrackSize.y = S(760);
         return 0;
     }
 
@@ -4722,6 +4881,11 @@ static LRESULT CALLBACK TeachProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_COMMAND:
+        /* 富文本格式工具条（B/I/U/字号/颜色/项目符号） */
+        if (LOWORD(wp) >= IDC_LMS_RICH_B && LOWORD(wp) <= IDC_LMS_RICH_BULLET) {
+            lms_teachrich_on_command(s_msgBody, LOWORD(wp));
+            return 0;
+        }
         if (LOWORD(wp) == IDC_LMS_STU_FILTER && HIWORD(wp) == CBN_SELCHANGE) {
             students_list_refresh();
             return 0;
