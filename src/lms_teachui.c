@@ -25,6 +25,8 @@
 
 #define WM_LMS_TIMESRC_DONE (WM_APP + 120)
 #define WM_LMS_NTPSRV_DONE  (WM_APP + 121)
+/* 图片条内容变了（粘贴/拖入/删除），要重排面板给它让高度 */
+#define WM_LMS_RICH_CHANGED (WM_APP + 130)
 
 #define IDC_CFG_TIME      4001
 #define IDC_CFG_WM        4002
@@ -2761,9 +2763,9 @@ static void attend_detail_open(void) {
 /* ------------------------------------------------------------------ */
 
 static void send_message(bool all) {
-    char title[LMS_MAX_TITLE] = "", body[LMS_MAX_BODY] = "";
-    get_text_utf8(s_hwnd, IDC_LMS_MSG_TITLE, title, sizeof(title));
-    if (!title[0]) strcpy(title, "教师消息");
+    /* 消息不再带标题：学生端卡片只显示正文，标题字段留空以兼容老客户端 */
+    const char* title = "";
+    char body[LMS_MAX_BODY] = "";
 
     char ips[256][46];
     int nip = 0;
@@ -2839,6 +2841,11 @@ static void send_message(bool all) {
                         L"提示", MB_ICONINFORMATION);
             return;
         }
+        /* 发送成功后保留正文和图片：老师常要连发几条相近的内容，
+           清空反而得重新敲一遍。撤回、重发都以这份内容为准。 */
+        refresh_msg_stat();
+        /* 降级提示必须放在刷新之后，否则会被 refresh_msg_stat 覆盖掉，
+           老师看不到"已改发纯文本"。 */
         int degraded = lms_teacher_rich_degraded();
         if (degraded > 0) {
             WCHAR w[128];
@@ -2846,10 +2853,6 @@ static void send_message(bool all) {
             w[127] = 0;
             SetWindowTextW(s_msgStat, w);
         }
-        /* 发成功了才清空：失败时内容留着，老师改一下就能重发 */
-        lms_teachrich_reset();
-        SetWindowTextW(s_msgBody, L"");
-        refresh_msg_stat();
         return;
     }
 
@@ -2903,14 +2906,10 @@ static void recall_message(void) {
         return;
     }
 
-    /* 撤回会让正在等确认的学生立刻能继续操作，属于不可逆动作，先确认 */
-    /* mi.title 是 UTF-8：用 %hs 会被当成 ANSI 逐字节解释，中文变乱码（同 2185 行） */
-    WCHAR wt[LMS_MAX_TITLE];
-    u2w(mi.title[0] ? mi.title : "最近一条消息", wt, LMS_MAX_TITLE);
-    WCHAR q[LMS_MAX_TITLE + 64];
-    _snwprintf(q, LMS_MAX_TITLE + 64, L"撤回「%ls」？\n\n已经弹出的学生端弹窗会立刻关闭。", wt);
-    q[LMS_MAX_TITLE + 63] = 0;
-    if (MessageBoxW(s_hwnd, q, L"确认撤回", MB_YESNO | MB_ICONQUESTION) != IDYES)
+    /* 撤回会让正在等确认的学生立刻能继续操作，属于不可逆动作，先确认。
+       消息已经没有标题了，这里不再引用标题，避免弹出"撤回「教师消息」？"。 */
+    if (MessageBoxW(s_hwnd, L"撤回最近一条消息？\n\n已经弹出的学生端弹窗会立刻关闭。",
+                    L"确认撤回", MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
 
     int n = lms_teacher_recall_last();
@@ -3049,12 +3048,11 @@ static void layout_att(void) {
     card_move_px(s_pageAtt, s_msgGroup, msgX, listTop, msgX + msgW, listTop + midH);
 
     int cx = msgX + S(16), cw = msgW - S(32);
-    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_TITLE_LBL), cx, listTop + S(44), S(36), S(20), TRUE);
-    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_TITLE), cx + S(40), listTop + S(40), cw - S(40), S(28), TRUE);
-    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_BODY_LBL), cx, listTop + S(76), S(36), S(20), TRUE);
+    /* 没有标题了：正文标签和工具条直接顶到面板上沿，正文多出 32px */
+    MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_MSG_BODY_LBL), cx, listTop + S(44), S(36), S(20), TRUE);
 
     /* 格式工具条与「正文」标签同一行，排在标签右边 */
-    int tbX = cx + S(44), tbY = listTop + S(72);
+    int tbX = cx + S(44), tbY = listTop + S(40);
     MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_RICH_B),     tbX, tbY, S(26), S(24), TRUE); tbX += S(30);
     MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_RICH_I),     tbX, tbY, S(26), S(24), TRUE); tbX += S(30);
     MoveWindow(GetDlgItem(s_pageAtt, IDC_LMS_RICH_U),     tbX, tbY, S(26), S(24), TRUE); tbX += S(30);
@@ -3065,7 +3063,7 @@ static void layout_att(void) {
 
     int ackY = listTop + midH - S(84) - S(26);
     int typeY = ackY - S(26);
-    int bodyTop = listTop + S(106);
+    int bodyTop = listTop + S(74);
     /* 图片条有图时才占高度，正文相应让出那一段 */
     int barH = s_richOk ? lms_teachrich_bar_height() : 0;
     int bodyH = typeY - S(10) - bodyTop - (barH > 0 ? barH + S(4) : 0);
@@ -3111,6 +3109,12 @@ static void layout_att(void) {
     MoveWindow(s_event, ax, bottomY + S(160), W - m * 2 - S(32), S(18), TRUE);
 }
 
+/* 图片条内容变化：从粘贴/拖放的控件回调里 PostMessage 出来，不在这里直接
+   layout——那会在 RichEdit 处理 WM_PASTE 的过程中把它自己 MoveWindow 掉。 */
+static void rich_images_changed(void) {
+    if (s_hwnd) PostMessageW(s_hwnd, WM_LMS_RICH_CHANGED, 0, 0);
+}
+
 static void build_att(HWND page) {
     card_reset(page);
     mk_button(page, IDC_LMS_BTN_REFRESH, L"刷新", 16, 16, 88, 30);
@@ -3137,33 +3141,32 @@ static void build_att(HWND page) {
     /* 建窗时的坐标按 1100 宽窗口摆一遍，只为首帧不错位；
        真正的定位由 layout_att() 按实际窗口尺寸重算。 */
     s_msgGroup = mk_group(page, 0, L"消息推送", 624, 62, 460, 380);
-    mk_label(page, IDC_LMS_MSG_TITLE_LBL, L"标题", 640, 106, 36, 20);
-    HWND hTitle = mk_edit(page, IDC_LMS_MSG_TITLE, 680, 102, 388, 28, 0);
-    mk_label(page, IDC_LMS_MSG_BODY_LBL, L"正文", 640, 138, 36, 20);
+    mk_label(page, IDC_LMS_MSG_BODY_LBL, L"正文", 640, 106, 36, 20);
 
     /* 正文优先用 RichEdit（能加粗变色、带图片）。这台机器上没有富文本
        组件时退回普通 EDIT，功能不受影响，只是没有格式。 */
     s_richOk = lms_teachrich_init();
     HWND hBody = NULL;
     if (s_richOk) {
-        hBody = lms_teachrich_create_body(page, IDC_LMS_RICH_BODY, 640, 168, 428, 190);
+        hBody = lms_teachrich_create_body(page, IDC_LMS_RICH_BODY, 640, 136, 428, 222);
         if (!hBody) s_richOk = false;
     }
     if (!s_richOk) {
-        hBody = mk_edit(page, IDC_LMS_MSG_BODY, 640, 168, 428, 190,
+        hBody = mk_edit(page, IDC_LMS_MSG_BODY, 640, 136, 428, 222,
                         ES_MULTILINE | ES_WANTRETURN | WS_VSCROLL);
-        /* 缓冲区是按字节算的（LMS_MAX_TITLE=96 / LMS_MAX_BODY=1800），输入框限制
-           按字符算。不设限的话，超长中文会让 w2u 转换失败：标题静默变"教师消息"，
-           正文弹"内容不能为空"，用户完全看不出是长度问题。30/590 个汉字正好落在
-           缓冲区容量内，留出余量。 */
+        /* 缓冲区是按字节算的（LMS_MAX_BODY=1800），输入框限制按字符算。
+           不设限的话，超长中文会让 w2u 转换失败，正文弹"内容不能为空"，
+           用户完全看不出是长度问题。590 个汉字正好落在缓冲区容量内。 */
         SendMessageW(hBody, EM_SETLIMITTEXT, 590, 0);
     }
     s_msgBody = hBody;
-    SendMessageW(hTitle, EM_SETLIMITTEXT, 30, 0);
     if (s_richOk) {
         lms_teachrich_attach(hBody);
-        lms_teachrich_create_toolbar(page, 690, 136, 24);
+        lms_teachrich_create_toolbar(page, 690, 104, 24);
         s_msgBar = lms_teachrich_create_bar(page, IDC_LMS_RICH_BAR, 640, 362, 428, 52);
+        /* 图片条高度是算出来的：粘贴/删除后必须重排，否则它一直是 0 高，
+           图片进了内存但界面上什么都不出现（实测就是这个症状）。 */
+        lms_teachrich_set_change_cb(rich_images_changed);
     }
     HWND ack = mk_check(page, IDC_LMS_MSG_ACK, L"需要学生点「确认」才放行", 640, 380, 428, 22);
     SendMessageW(ack, BM_SETCHECK, BST_CHECKED, 0);
@@ -4802,6 +4805,16 @@ static LRESULT CALLBACK TeachProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (pages[i] && IsWindowVisible(pages[i]))
                     RedrawWindow(pages[i], NULL, NULL,
                                  RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
+        return 0;
+
+    case WM_LMS_RICH_CHANGED:
+        /* 图片条从 0 高变成 N 行，或者删光后回到 0：整页重排一次，
+           正文高度跟着让位，被腾出的区域也要重刷。 */
+        if (s_pageAtt) {
+            layout_att();
+            RedrawWindow(s_pageAtt, NULL, NULL,
+                         RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
         }
         return 0;
 

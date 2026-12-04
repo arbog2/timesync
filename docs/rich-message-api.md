@@ -1,9 +1,27 @@
 # 富文本消息：接口契约
 
-## 实现状态（2026-12-03 已落地）
+## 实现状态（2026-12-03 已落地，2026-12-04 修订）
 
 下面这份接口契约写于设计阶段，与最终实现有出入。**以本节为准**，
 下面各节保留作为设计推导过程。
+
+2026-12-04 的两处修订已并入本节：**取消消息标题**、**学生端点缩略图无反应**（`SS_NOTIFY`）。
+后者是本次唯一的功能缺陷，详见「图片区的命中测试」一节。
+
+**模块命名变动**：设计阶段写的 `lms_rich_edit_*` 系列（`lms_rich_edit.c`）最终没有单独成文件，
+并入 `lms_teachrich.c` 并改名 `lms_teachrich_*`。下文各节保留旧名作为设计推导记录，
+对照关系如下——查代码时请用右列。
+
+| 设计阶段旧名 | 实际名称 | 所在文件 |
+|---|---|---|
+| `lms_rich_edit_init` / `_free` | `lms_teachrich_init` / 面板销毁时内部释放 | `src/lms_teachrich.c` |
+| `lms_rich_edit_open` / `_close` | `lms_teachrich_create_body` / 随父窗口销毁 | 同上 |
+| `lms_rich_edit_export` | `lms_teachrich_export` | 同上 |
+| `lms_rich_edit_reset` | `lms_teachrich_reset` | 同上 |
+| `lms_rich_edit_hwnd` | 创建时直接返回 HWND，无需再查 | 同上 |
+| `lms_rich_img_add/_remove/_clear` | `lms_teachrich_import_clipboard` / `_import_file` / 图片条内点击删除 / `lms_teachrich_reset` | 同上 |
+| `lms_rich_img_at` | `lms_teachrich_img_get(idx, &out)`（深拷贝） | 同上 |
+| `lms_send_req_t` / `lms_send_resp_t` | 直接 8 个参数 + `lms_teacher_rich_degraded()` | `src/lms_teacher.c` |
 
 ### 实际接口清单
 
@@ -21,6 +39,9 @@ int  lms_teachrich_img_count(void);
 int  lms_teachrich_img_get(int idx, lms_img_t* out);   /* 深拷贝，调用方 free */
 void lms_teachrich_reset(void);
 int  lms_teachrich_bar_height(void);      /* 无图片时为 0 */
+/* 图片条内容变化（粘贴/拖入/删除/清空）的回调。界面必须靠它重排：
+   条高是算出来的，从 0 变 N 行时没人重排，条就一直是 0 高。 */
+void lms_teachrich_set_change_cb(void (*fn)(void));
 
 /* src/lms_teacher.h —— 发送 */
 typedef struct {
@@ -35,6 +56,9 @@ int  lms_teacher_send_rich(const char** ips, int n, bool all,
                            const char* plain, bool need_ack, bool sticky);
 int  lms_teacher_rich_degraded(void);      /* 上次降级台数，读完即失效 */
 
+/* 注：title 参数仍然保留（帧里也照发），但界面自 2026-12-04 起不再有标题输入框，
+   调用方传 "" 即可。空标题必须放行——否则新教师端一条消息都发不出去。 */
+
 /* src/lms_rich.h —— 共用 */
 int      lms_rich_sanitize(const char* in, int in_len, char** out, int* out_len);
 void     lms_rich_to_plain(const char* rtf, int len, char* out, int cap);
@@ -45,6 +69,8 @@ bool lms_img_init(void);
 int  lms_img_from_clipboard(lms_img_t* out, char* err, int errcap);
 int  lms_img_from_file(const char* path, lms_img_t* out, char* err, int errcap);
 void lms_img_draw_thumb(HDC dc, const lms_img_t* img, RECT rc);
+/* 取像素尺寸：img->w/h 有效就直接用，否则解码 PNG 再取。预览窗靠它定窗口大小。 */
+bool lms_img_size(const lms_img_t* img, int* w, int* h);
 void lms_img_free(lms_img_t* img);
 ```
 
@@ -58,6 +84,12 @@ void lms_img_free(lms_img_t* img);
 | 校验 | SHA-256 | CRC32 | TCP 本身可靠，只需防"长度算错组出半截内容" |
 | 降级粒度 | 混合目标分别发两种格式 | 整条降级 | 同一条消息发两种帧类型会出现两张卡片 |
 | 最小窗口高度 | 660 | 760 | 富文本区要放下工具条、正文（140px）和图片条 |
+| 消息标题 | 有独立「标题」输入框 | **取消标题**，正文标签顶到面板上沿 | 学生端卡片本来就不显示标题，白占一行高度；`title` 字段仍留在帧里给老客户端 |
+| 学生端卡片宽 | 400 | 440 | 88px 缩略图能排 3 列，6 张图正好 2 行 |
+| 图片缩略图 | 172×120，每行 2 张 | 88×64，每行 3 张 | 卡片宽度有限，两行就能放下 6 张，正文留给文字 |
+| 发送成功后 | 清空正文与图片 | **保留**正文与图片 | 老师连发相近内容是常态，清空等于重敲一遍 |
+| 图片查看窗 | 屏幕 80% 等比缩放 | 82%×78%，小图最多放大 3 倍 | 留出任务栏与页脚的余量；小图放大过头全是马赛克 |
+| 撤回确认 | 弹「撤回「标题」？」 | 弹「撤回最近一条消息？」 | 消息没有标题了，再引用标题只会显示占位文案 |
 
 ### 面板几何（460 宽，实际值）
 
@@ -65,12 +97,12 @@ void lms_img_free(lms_img_t* img);
 |---|---|
 | 面板宽 `msgW` | 460 |
 | 内边距 / 内容宽 | 16 / 428 |
-| 标题标签 / 输入 | 36 宽 / 388 宽 |
-| 正文标签 | `listTop + 76` |
-| 工具条 | `cx + 44`，7 个按钮（B/I/U/A+/A-/字色/•），高 24 |
-| 正文框 | `listTop + 106`，高 = `typeY - 10 - bodyTop - 图片条高`，下限 60 |
-| 图片条 | 正文框下方 4px，高 = 图片数决定的行数（每行 3 张 88x64） |
-| 学生端卡片 | 标题 48 + 正文 140 + 图片区 + 页脚 44 |
+| 标题标签 / 输入 | **已取消**（没有这一行） |
+| 正文标签 | `listTop + 44` |
+| 工具条 | `cx + 44`、`listTop + 40`，7 个按钮（B/I/U/A+/A-/字色/•），高 24 |
+| 正文框 | `listTop + 74`，高 = `typeY - 10 - bodyTop - 图片条高`，下限 60 |
+| 图片条 | 正文框下方 4px，高 = 图片数决定的行数（每行 3 张 88x64，间距 6） |
+| 学生端卡片 | 宽 440，顶留白 14 + 正文 + 8 + 图片区 + 页脚 44 |
 
 ### 关键调用时机
 
@@ -79,8 +111,41 @@ void lms_img_free(lms_img_t* img);
 | `build_att()` | `lms_teachrich_init()` → `create_body()` → `attach()` → `create_toolbar()` → `create_bar()` |
 | 用户粘贴/拖图 | 子类化 WndProc 拦截 → `lms_img_from_clipboard/file()` → 入图片条 |
 | 点发送 | `export()` → `lms_rich_sanitize()`（拒绝危险组）→ `lms_teacher_send_rich()` |
-| 发送成功 | `lms_teachrich_reset()` + 清空编辑框 |
+| 发送成功 | **不 reset**，正文与图片都保留，只刷新状态行与降级提示 |
 | 发送失败 | **不动**编辑器和图片条，老师改一下就能重发 |
+| 图片条内容变化 | `bar_refresh()` → `s_on_change()` → `PostMessage(WM_LMS_RICH_CHANGED)` → `layout_att()` |
+
+> 图片条的重排必须走 `PostMessage`，不能在回调里直接 `layout_att()`：那会在
+> RichEdit 处理 `WM_PASTE` 的过程中把它自己 `MoveWindow` 掉。
+
+### 图片区的命中测试（2026-12-04 修复）
+
+学生端卡片的图片区是一个 `STATIC` 子窗口 + `SetWindowSubclass`。**样式必须带
+`SS_NOTIFY`**，否则 STATIC 的窗口过程对 `WM_NCHITTEST` 返回 `HTTRANSPARENT`，
+鼠标点击直接穿透给卡片父窗口，子类过程永远收不到 `WM_LBUTTONDOWN`，
+`img_view_open()` 一次都不会被调用——表现就是「点缩略图没反应」。
+
+三处约束，缺一处都可能复发：
+
+| 位置 | 要求 | 原因 |
+|---|---|---|
+| `rich_img_create()` | 样式含 `SS_NOTIFY` | 没它就没有 `HTCLIENT`，点击被穿透 |
+| `ImgBarProc` | `WM_NCHITTEST` 显式 `return HTCLIENT` | 双保险：即使有人改动创建样式，子类过程仍能拿到点击 |
+| `MsgCardProc` | `WM_LBUTTONDOWN` 兜底走 `card_img_click()` | 万一点击仍落到卡片，用屏幕坐标反查图片区矩形后补一次 |
+
+命中测试与绘制**共用同一份几何**（`imgbar_hit_test()` 与 `WM_PAINT` 都按
+`IMG_COLS`/`IMG_TH_W`/`IMG_TH_H`/`IMG_GAP` 算），任何一边单独改都会让"画在这、点在别处"。
+
+> 复现与回归脚本：`tools/test_static_hittest.cpp`（无头验证命中行为）、
+> `tools/e2e_img_preview.py`（起真实学生端 + 模拟教师端发图，用真实鼠标事件点缩略图，
+> 覆盖 x64/x86 × 一次消息/常驻消息 四种组合）。
+
+### 图片宽高是可选字段
+
+`MSG_RICH_BEGIN` 的 `img_w` / `img_h` 只用于"开预览窗时先知道比例"。老教师端不发这两个
+字段，解析出来是全 0，**不能当成错误**：`lms_img_draw_thumb()` 与 `lms_img_size()` 都会
+退回到"解码 PNG 再取尺寸"。反过来，带长度异常（`> LMS_MAX_IMG_BYTES`）的图直接不画，
+那是数据被破坏的信号。
 
 > 配套文档：`docs/rich-message-design.md`（方案与选型）
 > 本文只定义接口：请求/响应字段、参数含义、调用时机、与消息面板的数据交互。
@@ -104,8 +169,8 @@ void lms_img_free(lms_img_t* img);
 | 面板左 `msgX` | `W - 16 - msgW` | 右侧贴边 |
 | 内边距 | 16 | 上下左右一致 |
 | 内容宽 `cw` | `msgW - 32` = 428 | 所有子控件宽度基准 |
-| 标题标签 | 36 × 20 | 固定在 `cx` |
-| 标题输入 | `cw - 40` | 标签右侧 4px 起 |
+| 标题行 | — | **已取消**，正文标签直接占 `listTop + 44` |
+| 正文标签 | 36 × 20 | 固定在 `cx`，与工具条同一行（工具条排在标签右侧） |
 | 正文输入 | `cw` | 满宽 |
 | 单选行 | 92 + 96 偏移 + 160 | 「一次消息」+「常驻消息（不拦人）」 |
 | 按钮行 | `(cw - 16) / 3` 等分 | 发给选中 / 全体广播 / 撤回 |
@@ -116,17 +181,19 @@ void lms_img_free(lms_img_t* img);
 
 ### 工具条预留槽
 
-格式工具条将来插在「正文」标签与正文框之间，几何已经预留好：
+~~格式工具条插在「正文」标签与正文框之间~~ —— **实现时改为与「正文」标签同一行，
+排在标签右侧**（垂直空间不够：正文区要留给正文和图片条）。实际几何：
 
 ```
-bodyTop_toolbar = listTop + 100          // 工具条顶
-toolbarH        = 28
-bodyTop         = listTop + 132          // 正文顶（现为 100，加工具条后 +32）
-bodyH           = typeY - 10 - bodyTop   // 自动少 32
+labelY  = listTop + 44                   // 「正文」标签
+toolbarY= listTop + 40                   // 工具条，与标签同行
+tbX     = cx + 44                        // 标签右侧
+bodyTop = listTop + 74                   // 正文顶
+bodyH   = typeY - 10 - bodyTop - (图片条高 + 4)
 ```
 
-工具条按钮 7 个，每个 32×28，合计 224，`cw=428` 有富余。
-加工具条时只改上述 3 个常量，不动面板整体几何，也不影响其他控件。
+工具条按钮 7 个（B/I/U/A+/A-/字色/•），每个 26×24、间距 4，合计 206，
+从 `cx + 44` 排到 `cx + 250`，`cw=428` 有富余。
 
 ## 1. L1：编辑模块接口
 
@@ -181,7 +248,7 @@ int lms_rich_edit_export(char** rtf, int* len, char* err, int errcap);
 | 0 | 成功 | 继续组装 `lms_rich_msg_t` |
 | -1 | 未初始化 | 内部错误，提示"富文本编辑器不可用" |
 | -2 | 正文为空 | 提示"内容不能为空" |
-| -3 | RTF 超过 256KB | 提示"内容过长，请精简" |
+| -3 | RTF 超过 192KB | 提示"内容过长，请精简" |
 | -4 | `EM_STREAMOUT` 失败 | 提示"导出失败，请重试" |
 
 **调用时机**：点击「发给选中 / 全体广播」后、调用 `lms_teacher_send_rich` 之前，
@@ -197,7 +264,8 @@ void lms_rich_edit_set_text(const char* u8); /* 纯文本回填，忽略格式 *
 ```
 
 **调用时机**：
-- `reset`：`lms_teacher_send_rich` 返回 0 之后（不管有没有降级目标，消息都已进发送记录）。
+- `reset`：**现行实现不在发送成功后调用**（正文与图片保留，方便连发）。
+  只在老师主动清空、或降级模式下切换编辑器时调用。
 - `set_text`：只在降级模式（`s_rich_ok=false`）或草稿恢复时用。
 
 ### 1.4 图片条
@@ -254,7 +322,7 @@ typedef struct {
 } lms_rich_msg_t;
 
 typedef struct {
-    const char*           title;     /* [in] UTF-8，≤30 字，非空 */
+    const char*           title;     /* [in] UTF-8；界面已取消标题，传 "" 即可 */
     const lms_rich_msg_t* rich;      /* [in] 富文本载荷；NULL 走纯文本 */
     const char*           plain;     /* [in] rich==NULL 时必填，UTF-8 */
     bool                  need_ack;  /* [in] 是否要求学生点确认才放行 */
@@ -269,8 +337,8 @@ typedef struct {
 
 | 字段 | 必填 | 取值范围 | 缺省/边界语义 |
 |---|---|---|---|
-| `title` | 是 | ≤30 字（UTF-8 ≤90 字节） | 空串按"教师消息"显示，但发送前应拦下 |
-| `rich` | 二选一 | RTF ≤256KB，图 ≤6 张 | 为 NULL 时用 `plain` |
+| `title` | **否** | ≤30 字（UTF-8 ≤90 字节） | 2026-12-04 起界面不再有标题输入框，允许空串；字段仍随帧下发，老学生端照旧读 |
+| `rich` | 二选一 | RTF ≤192KB，图 ≤6 张 | 为 NULL 时用 `plain` |
 | `plain` | 二选一 | ≤1800 字节 UTF-8 | `rich` 非空时忽略 |
 | `need_ack` | 是 | 0/1 | `sticky=true` 时强制忽略（常驻不要确认） |
 | `sticky` | 是 | 0/1 | 常驻消息不占 `msg_active`，走独立记录 |
@@ -292,18 +360,19 @@ int lms_teacher_send_rich(const lms_send_req_t* req, lms_send_resp_t* resp);
 
 | 返回 | 含义 | 面板动作 |
 |---|---|---|
-| ≥0 | 成功，值等于 `accepted` | 若 `degraded>0` 追加提示；`reset` 编辑器 |
+| ≥0 | 成功，值等于 `accepted` | 先 `refresh_msg_stat()`，再在**其后**追加 `degraded>0` 的提示（顺序反了会被刷掉）；**不 reset 编辑器** |
 | -1 | 服务未启动（`t.th == NULL`） | "消息服务未启动" |
-| -2 | 参数非法（title 空 / rich 与 plain 都空 / all=false 且 ips 空） | 提示具体原因 |
-| -3 | RTF 超 256KB | "内容过长" |
+| -2 | 参数非法（rich 与 plain 都空 / all=false 且 ips 空；**title 空不算错**） | 提示具体原因 |
+| -3 | RTF 超 192KB | "内容过长" |
 | -4 | 图片规格不符（张数/单张/合计） | "图片超限" |
 | -5 | 没有在线目标 | "没有可发送的机器" |
 
 **调用时机**：`send_message(bool all)` 内部，参数组装完之后、状态刷新之前。
 
 **关键约定：`lms_teacher_send_rich` 内部对 RTF 和图片做深拷贝。**
-面板在函数返回后可以立即 `lms_rich_edit_reset()` + `lms_rich_img_clear()`，
-不存在悬垂指针。这条是接口契约的硬约束。
+面板在函数返回后可以立即释放自己的 RTF / PNG 副本，不存在悬垂指针。
+这条是接口契约的硬约束。（实现里发送成功后**故意不 reset** 编辑器，
+那是交互选择，与所有权无关。）
 
 ### 2.3 调用时序
 
@@ -315,9 +384,9 @@ int lms_teacher_send_rich(const lms_send_req_t* req, lms_send_resp_t* resp);
   ├─ ③ lms_teacher_send_rich(&req,&resp)
   │      ├─ 返回 <0 → 按错误码提示，编辑器内容保留（老师可改后重发）
   │      └─ 返回 ≥0
-  │            ├─ resp.degraded > 0 → 状态行「N 台客户端过旧，已改发纯文本」
-  │            ├─ ④ lms_rich_edit_reset() + lms_rich_img_clear()
-  │            └─ ⑤ refresh_msg_stat()
+  │            ├─ ④ refresh_msg_stat()              ; 先刷新状态行
+  │            ├─ ⑤ resp.degraded > 0 → 再写降级提示 ; 后写，否则被 ④ 覆盖
+  │            └─ （不 reset：正文与图片保留，方便连发相近内容）
   └─ 结束
 ```
 
@@ -381,14 +450,14 @@ int lms_teacher_send_rich(const lms_send_req_t* req, lms_send_resp_t* resp);
 |---|---|---|
 | 页面创建 | `build_att()` → `lms_rich_edit_open()` | 就绪，正文空 |
 | 用户输入 | 无（RichEdit 自己处理） | 内容变化，撤销栈累积 |
-| 用户粘贴图片 | 面板拦 `WM_PASTE` → `import` → `add` | 图片条 +1，正文不变 |
+| 用户粘贴图片 | 子类化拦 `WM_PASTE`/`WM_DROPFILES` → `import` → `add` → `s_on_change()` | 图片条 +1，`PostMessage(WM_LMS_RICH_CHANGED)` 触发重排 |
 | 点发送 | `export` → `send_rich` | 内容不变（未 reset） |
-| 发送成功 | `reset` + `img_clear` | 清空，图片条归零 |
+| 发送成功 | 只 `refresh_msg_stat()` + 降级提示 | **内容与图片都保留**，方便连发 |
 | 发送失败 | 无动作 | 内容和图片都保留，老师可改后重发 |
-| 页面销毁 | `lms_rich_edit_close()` | 释放 RichEdit 与图片缓冲 |
+| 页面销毁 | `lms_teachrich_reset()` 由模块自身在销毁时清 | 释放 RichEdit 与图片缓冲 |
 
-关键：**发送失败不 reset**。这是有意的——机房环境下老师改一个错别字重发是常态，
-清空等于让他重打一遍。
+关键：**发送成功也不 reset**。机房环境下老师连发几条相近内容是常态，
+清空等于让他重敲一遍；撤回、重发都以这份内容为准。
 
 ### 4.3 状态行映射
 
@@ -408,9 +477,9 @@ int lms_teacher_send_rich(const lms_send_req_t* req, lms_send_resp_t* resp);
 采用两级：
 
 1. **输入时**：只限制纯文本字符数（沿用 `EM_SETLIMITTEXT 590`），给即时反馈；
-2. **发送时**：导出后校验 `rtf_len ≤ 256KB`，超限返回 -3。
+2. **发送时**：导出后校验 `rtf_len ≤ 192KB`，超限返回 -3。
 
-按 590 字估算，最坏情况 RTF ≈ 4KB，离 256KB 极远，实际不会触发。
+按 590 字估算，最坏情况 RTF ≈ 4KB，离 192KB 极远，实际不会触发。
 上限存在的意义是防止未来放宽字数限制或粘贴超大内容时失控。
 
 ## 5. 降级路径的接口表现
@@ -422,11 +491,13 @@ int lms_teacher_send_rich(const lms_send_req_t* req, lms_send_resp_t* resp);
 | RTF 过滤后为空 | 返回 -2 | 提示"内容不能为空" |
 | 图片全部解码失败 | `img_n=0`，正文照发 | 状态行"图片处理失败，已忽略" |
 
-## 6. 待定项
+## 6. 待定项（2026-12-04 已定）
 
-| 项 | 现状 | 需要谁定 |
+| 项 | 现状 | 结论 |
 |---|---|---|
-| 工具条按钮集合 | 预留 B/I/U/字号/颜色/项目符号/清除格式 7 个 | 老师确认是否够用 |
-| 图片条位置 | 预留正文下方 72px | 若与状态行冲突需调整 |
-| RTF 上限 256KB | 按 590 字估算余量极大 | 可下调到 64KB 省内存 |
-| 学生端卡片最大高度 | 设计文档取屏高 60% | 需在实机上验证投影效果 |
+| 工具条按钮集合 | B/I/U/字号/颜色/项目符号 + 清除格式，共 7 个 | 已按此落地，老师试用后再加 |
+| 图片条位置 | 正文框下方 4px，有图才占高度 | 已落地；靠 `lms_teachrich_set_change_cb()` 触发重排 |
+| RTF 上限 | `LMS_MAX_RTF = 192KB`（原写 256KB） | 按 590 字估算余量极大，实际不会触发 |
+| 学生端卡片最大高度 | 工作区 62%（原设计 60%） | 已在投影与 1080p 实机截图确认 |
+| 消息标题 | 已取消 | 学生端卡片本来不显示标题，白占高度 |
+| 缩略图点击 | STATIC 需 `SS_NOTIFY` | 已修，见「图片区的命中测试」 |

@@ -65,7 +65,7 @@ RichEdit 4.1 不支持 `EM_INSERTIMAGE`、只能靠 `\pict` 硬拼 RTF 的坑。
 | `src/lms_rich.h/.c` | 共用 | RTF 危险组过滤、纯文本降级、CRC32、载荷分配释放 |
 | `src/lms_img.h/.cpp` | 共用（编译两份） | GDI+ 初始化、剪贴板取图、DIB 翻转、缩放、PNG 编码/解码、缩略图绘制 |
 | `src/lms_teachrich.h/.c` | 教师端 | RichEdit 正文、格式工具条、图片条、粘贴/拖拽拦截、RTF 导出 |
-| `src/lms_rich_edit.c` | 教师端 | RichEdit 子类化、粘贴/拖拽拦截、格式工具条联动、`EM_STREAMOUT` 导出 |
+| ~~`src/lms_rich_edit.c`~~ | — | **未单独成文件**，职责已并入 `lms_teachrich.c`（见接口文档的命名对照表） |
 
 改造点：
 
@@ -98,7 +98,7 @@ RichEdit 4.1 不支持 `EM_INSERTIMAGE`、只能靠 `\pict` 硬拼 RTF 的坑。
 
 ```
 点「发给选中 / 全体广播」
-  → 校验：RTF ≤256KB，图片 ≤6 张、单张 ≤512KB、合计 ≤2MB
+  → 校验：RTF ≤192KB（`LMS_MAX_RTF`），图片 ≤6 张、单张 ≤512KB
   → EM_STREAMOUT(SF_RTF) 导出正文 RTF → lms_rich_sanitize() 白名单过滤
   → 生成 msg id（同现有 t.session + 自增 id）
   → 建发送记录 rec（RTF 副本 + 6 张 PNG 指针）
@@ -140,14 +140,18 @@ UI 线程
 
 ```c
 /* lms_teacher.c 内 lms_msg_rec_t 扩展 */
-char*                rtf;        /* UTF-8/ASCII RTF 副本，≤256KB */
+char*                rtf;        /* UTF-8/ASCII RTF 副本，≤192KB */
 int                  rtf_len;
 int                  img_n;
 lms_img_t            img[LMS_MAX_MSG_IMG];   /* {png*, len, w, h} */
 ```
 
-预算：8 条记录 × (256KB + 6×512KB) = 最大 26MB。超过 24MB 时按 LRU 释放最旧的
-`img` 数据（RTF 保留），被释放的记录如果收到撤回请求仍能正常撤，只是无法补发图片。
+预算：`LMS_MSG_RECORDS = 8` 条 × (192KB + 6×512KB) 上限约 26MB。
+
+**实际淘汰策略是环形复用，不是 LRU**：`rec_new_locked()` 取
+`t.msgs[t.msg_rec_next % LMS_MSG_RECORDS]`，复用槽位前先 `rec_free_rich(r)`
+把上一条的 RTF 与全部 PNG 释放掉。所以第 9 条消息会直接顶掉最老那条的富文本载荷，
+被顶掉的记录仍能撤回（id/state 还在），但已经补发不了图片。
 
 ### 学生端
 
@@ -182,7 +186,7 @@ lms_img_t            img[LMS_MAX_MSG_IMG];   /* {png*, len, w, h} */
 ### 体积
 
 中文经 `EM_STREAMOUT` 后按 `\'hh` 编码，每字 6 字节（UTF-8 是 3 字节）。
-590 字正文约 4KB RTF，2000 字约 13KB。上限 256KB 足够，超限在发送前拦下并提示
+590 字正文约 4KB RTF，2000 字约 13KB。上限 192KB 足够，超限在发送前拦下并提示
 "内容过长，请精简格式后重发"。
 
 代码页依赖（实测结论）：`SF_UNICODE` **并没有**让中文变成 `\uN?` 转义，它只影响
@@ -228,8 +232,8 @@ MSG_RICH_BEGIN
   rtf_sha=<SHA-256 前 16 字节 hex>
   img_n=<0..6>
   img_len=<逗号分隔，如 102400,204800>
-  img_w=<逗号分隔>
-  img_h=<逗号分隔>
+  img_w=<逗号分隔>      ; 可选，老教师端不发
+  img_h=<逗号分隔>      ; 可选，老教师端不发
   total=<总块数>
 
 MSG_RICH_CHUNK
@@ -260,6 +264,10 @@ MSG_RICH_ABORT        /* 任一侧都可发：教师端换消息，或学生端�
 4. **能力位 `richmsg`** 写入 HELLO 的 `cap` 字段，教师端据此分流。
 5. **协议版本不升**（`LMS_PROTO_VER` 保持 1）：新增帧类型是可选的，
    不存在"版本不匹配就断连"的问题。
+6. **`img_w` / `img_h` 是可选字段**。它们只用于"开预览窗前先知道比例"，
+   缺失时学生端退回到解码 PNG 再取尺寸。所以接收端解析出全 0 **不是错误**，
+   不能据此跳过绘制——`lms_img_draw_thumb()` 早期因为要求 `w/h > 0` 直接 return，
+   症状是整排缩略图格子空白。
 
 ### 与现有撤回/补发的衔接
 
@@ -376,14 +384,21 @@ RichEdit 默认不允许粘贴位图（未启用 `ECOLE_*` 时直接拒绝），
 富文本卡片改为：
 
 ```
-宽度：固定 400
-高度：48（标题）+ 正文高（≤320）+ 图片区（按行数）+ 44（页脚）
-      总高 ≤ 屏高 × 60%
+宽度：固定 440
+高度：14（顶留白）+ 正文高 + 8 + 图片区 + 44（页脚）
+      总高 ≤ 工作区 × 62%（card_max_h()）
+      正文最多 = card_max_h() - 14 - 44 - (图片区 + 8)，下限 72
 正文：RichEdit 高度 = 总高 - 其他；超出时 RichEdit 内部滚动（WS_VSCROLL）
-图片：每行 2 张，缩略图 172×120，间距 8，行高 128
+图片：每行 3 张，缩略图 88×64，间距 6，行高 70
 ```
 
 常驻卡片仍然贴右下角，一次消息卡片按现有 `msg_card_top()` 逻辑往上让位。
+
+**没有标题行**。设计阶段留了 48px 标题，实现时取消了：学生端卡片本来就只显示
+正文与页脚，标题行等于白占高度。`title` 字段仍留在帧里给老客户端读，界面不再填。
+
+图片区高度由张数算出（`rich_img_height()`）：`rows * (IMG_TH_H + IMG_GAP) + IMG_GAP`，
+0 张时为 0，卡片不高出空白。
 
 ### RichEdit 作为展示控件的适配
 
@@ -399,8 +414,19 @@ RichEdit 默认不允许粘贴位图（未启用 `ECOLE_*` 时直接拒绝），
 
 ### 图片查看窗
 
-点缩略图 → 独立 `WS_POPUP` 置顶窗，按屏幕 80% 等比缩放，滚动条平移，
-`Esc`/点击关闭。窗口类复用 `LMSNotifyCard` 的注册方式另建一个 `LMSImgView`。
+点缩略图 → 独立 `WS_POPUP` 置顶窗（`WS_EX_TOPMOST | WS_EX_TOOLWINDOW`），
+窗口类 `LMSImgView`，按工作区 **82% × 78%** 等比缩放，小图最多放大 3 倍
+（再大全是马赛克），最小 380×260。深色底 + 48px 底栏 + 「关  闭」按钮，
+`Esc` / 回车 / 空格 / 按钮 / `WM_CLOSE` 都能退。
+
+打开预览时若当前卡片是"一次消息"且不需要确认，会**停掉自动收起定时器**并发一个
+10 秒的宽限：学生正在看图时卡片突然消失会很突兀。
+
+**点击必须真的到达图片区**。图片区是 `STATIC` 子窗口 + `SetWindowSubclass`，
+样式漏了 `SS_NOTIFY` 时 STATIC 对 `WM_NCHITTEST` 返回 `HTTRANSPARENT`，点击会
+穿透给卡片父窗口，`ImgBarProc` 收不到 `WM_LBUTTONDOWN`，表现为「点缩略图没反应」。
+所以：创建时带 `SS_NOTIFY`、`ImgBarProc` 里 `WM_NCHITTEST` 返回 `HTCLIENT`、
+`MsgCardProc` 再用 `card_img_click()` 兜一次，三处叠加。
 
 ## 11. 兼容与降级
 
@@ -437,7 +463,7 @@ Win7 自带 `Msftedit.dll`（Vista 起就在系统目录），缺失概率极低
 |---|---|
 | RTF 校验失败 / SHA 不符 | 该消息标记失败，回执 `MSG_RICH_ABORT`，UI 不弹卡片；教师端标"投递失败" |
 | 图片解码失败（单张） | 该张画占位块「图片无法显示」，其余照常 |
-| RTF 长度超限（>256KB） | 教师端发送前拦下，提示精简 |
+| RTF 长度超限（>192KB） | 教师端发送前拦下，提示精简 |
 | 图片超限 | 教师端粘贴时拦下，提示压缩或减少张数 |
 | 组装超时（30s 未收齐） | 学生端丢弃上下文并回 `ABORT`；教师端标失败 |
 | 学生端内存不足 | 丢弃整条消息并回 `ABORT`，不影响其他消息 |
@@ -498,3 +524,12 @@ P1 就可以先合入，图片能力作为独立增量，避免一次性改动�
 | 常驻富文本消息 | 一直挂着，重启学生端后恢复 |
 | x86 + x64 混编 | 两端都能正常收发（PNG/RTF 无架构差异） |
 | Win7 实机 | 不依赖 WebView2，RichEdit 正常渲染 |
+| 点缩略图 | 弹出置顶大图窗，尺寸随图片比例；点空白处不弹 |
+| 点第 2 / 3 / N 张缩略图 | 打开的是对应那张，不是第一张 |
+| 双击缩略图 | 与单击行为一致，不会开两个窗 |
+| 关图后卡片仍可确认 / 自动收起 | 停掉的定时器在关闭预览后重新武装 |
+| 教师端不发 `img_w`/`img_h` | 学生端仍能画出缩略图与预览窗（解码补尺寸） |
+
+自动化回归：`tools/e2e_img_preview.py`（真实 `timesync.exe` + 模拟教师端，
+真实鼠标事件点缩略图，覆盖 x64/x86 × 一次消息/常驻消息），
+`tools/lms_e2e.py`（既有链路：消息确认、配置下发、签到、撤回）。

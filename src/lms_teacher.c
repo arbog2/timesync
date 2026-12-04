@@ -576,8 +576,9 @@ static void handle_hello(lms_peer_t* p, const char* payload) {
     peer_enqueue(p, ok.b.p, ok.b.len);
     lms_msg_free(&ok);
 
-    LOG_INFO("lms-teacher: %s online host=%s user=%s roster=%s",
-             p->ip, p->host, p->user, p->in_roster ? p->name : "-");
+    LOG_INFO("lms-teacher: %s online host=%s user=%s roster=%s build=%s caps=%s",
+             p->ip, p->host, p->user, p->in_roster ? p->name : "-",
+             p->build[0] ? p->build : "?", p->caps);
     t.ver++;
 
     /* 以下补发都要读 t.msg_active / 发送记录，必须持锁：
@@ -1515,11 +1516,19 @@ int lms_teacher_rich_degraded(void) {
 
 /* 发 BEGIN：告诉学生端这条消息有多大、分几块。调用方必须持锁。 */
 static void rich_send_begin_locked(lms_peer_t* p, lms_msg_rec_t* r) {
-    char lens[128] = "";
+    char lens[128] = "", ws[128] = "", hs[128] = "";
     for (int i = 0; i < r->rich_img_n; i++) {
         char one[16];
+
         _snprintf(one, sizeof(one), "%s%d", i ? "," : "", r->rich_img_len[i]);
         strncat(lens, one, sizeof(lens) - strlen(lens) - 1);
+
+        /* 宽高是给接收端排版用的（缩略图比例、图片查看窗），缺失时学生端
+           只能等解码后才知道尺寸——两边都留着，别只发长度。 */
+        _snprintf(one, sizeof(one), "%s%d", i ? "," : "", r->rich_img_w[i]);
+        strncat(ws, one, sizeof(ws) - strlen(ws) - 1);
+        _snprintf(one, sizeof(one), "%s%d", i ? "," : "", r->rich_img_h[i]);
+        strncat(hs, one, sizeof(hs) - strlen(hs) - 1);
     }
 
     lms_msg_t b;
@@ -1532,6 +1541,8 @@ static void rich_send_begin_locked(lms_peer_t* p, lms_msg_rec_t* r) {
     lms_msg_add_int(&b, "img_n", r->rich_img_n);
     lms_msg_add_int(&b, "total", r->chunk_n);
     lms_msg_add(&b, "img_len", lens);
+    lms_msg_add(&b, "img_w", ws);
+    lms_msg_add(&b, "img_h", hs);
     lms_msg_add(&b, "title", r->title);
     peer_enqueue(p, b.b.p, b.b.len);
     lms_msg_free(&b);
@@ -1637,7 +1648,8 @@ int lms_teacher_send_rich(const char** ips, int n, bool all,
                            const char* title, const lms_teacher_rich_t* rich,
                            const char* plain, bool need_ack, bool sticky) {
     if (!t.th) return -1;
-    if (!title || !title[0]) return -2;
+    /* 标题字段保留在帧里（老学生端还会读），但界面已经不发标题了，
+       空标题必须放行，否则新教师端一条消息都发不出去。 */
     if (!rich && (!plain || !plain[0])) return -2;
     if (!all && (!ips || n <= 0)) return -2;
     if (rich && rich->rtf_len > LMS_MAX_RTF) return -3;

@@ -30,6 +30,7 @@ static HFONT   s_fontBold;
 static lms_img_t s_imgs[LMS_MAX_MSG_IMG];
 static int       s_imgN;
 static HWND      s_bar;
+static void    (*s_on_change)(void);   /* 内容变化 → 通知界面重排 */
 
 /* ------------------------------------------------------------------ */
 /* 初始化                                                              */
@@ -200,6 +201,9 @@ static void insert_bullet(HWND h, void* arg) {
 
 void lms_teachrich_on_command(HWND rich, int id) {
     if (!rich) return;
+    /* 诊断用：老师点了哪个格式按钮。配合 export 后的 RTF dump 能定位
+       "设了格式但发出去没有"到底断在哪一环。 */
+    LOG_INFO("lms-rich: cmd id=%d", id);
     DWORD b = CFM_BOLD, i = CFM_ITALIC, u = CFM_UNDERLINE;
     int up = 20, down = -20;           /* 每次 1 磅 */
     switch (id) {
@@ -241,6 +245,8 @@ int lms_teachrich_bar_height(void) {
     bar_layout(&rows, &cols, &cw, &ch);
     return ch;
 }
+
+static void bar_refresh(void);
 
 static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -291,7 +297,7 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 lms_img_free(&s_imgs[i]);
                 for (int k = i; k < s_imgN - 1; k++) s_imgs[k] = s_imgs[k + 1];
                 s_imgN--;
-                InvalidateRect(hwnd, NULL, FALSE);
+                bar_refresh();
                 return 0;
             }
         }
@@ -328,6 +334,11 @@ HWND lms_teachrich_create_bar(HWND parent, int id, int x, int y, int w, int h) {
 
 static void bar_refresh(void) {
     if (s_bar) InvalidateRect(s_bar, NULL, FALSE);
+    if (s_on_change) s_on_change();
+}
+
+void lms_teachrich_set_change_cb(void (*fn)(void)) {
+    s_on_change = fn;
 }
 
 static int img_add(const lms_img_t* img) {
@@ -515,6 +526,17 @@ int lms_teachrich_export(HWND rich, char** rtf, int* len, char* err, int errcap)
         return -2;
     }
     LOG_INFO("lms-rich: export ok, %d bytes rtf", (int)s_outLen);
+    {
+        /* 诊断：把 RTF 头部打进日志，确认格式控制字（\b \fs \cf）在不在流里 */
+        char dump[520];
+        int dn = 0;
+        for (size_t i = 0; i < s_outLen && dn < (int)sizeof(dump) - 1; i++) {
+            char c = s_outBuf[i];
+            dump[dn++] = (c == '\r' || c == '\n') ? ' ' : c;
+        }
+        dump[dn] = '\0';
+        LOG_INFO("lms-rich: rtf head: %s", dump);
+    }
     if (s_outLen > LMS_MAX_RTF) {
         free(s_outBuf);
         s_outBuf = NULL;

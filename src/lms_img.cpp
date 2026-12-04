@@ -347,8 +347,52 @@ int lms_img_from_clipboard(lms_img_t* out, char* err, int errcap) {
     return rc;
 }
 
+bool lms_img_size(const lms_img_t* img, int* w, int* h) {
+    if (w) *w = 0;
+    if (h) *h = 0;
+    if (!img || !img->png || img->len <= 0) return false;
+    if (img->w > 0 && img->h > 0) {
+        if (w) *w = img->w;
+        if (h) *h = img->h;
+        return true;
+    }
+    if (!lms_img_init()) return false;
+
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)img->len);
+    if (!hg) return false;
+    void* p = GlobalLock(hg);
+    if (!p) { GlobalFree(hg); return false; }
+    memcpy(p, img->png, (size_t)img->len);
+    GlobalUnlock(hg);
+
+    IStream* st = NULL;
+    if (FAILED(CreateStreamOnHGlobal(hg, TRUE, &st)) || !st) {
+        GlobalFree(hg);
+        return false;
+    }
+    bool ok = false;
+    Gdiplus::GpBitmap* bmp = NULL;
+    if (Gdip::GdipCreateBitmapFromStream(st, &bmp) == Ok && bmp) {
+        UINT iw = 0, ih = 0;
+        if (Gdip::GdipGetImageWidth((Gdiplus::GpImage*)bmp, &iw) == Ok &&
+            Gdip::GdipGetImageHeight((Gdiplus::GpImage*)bmp, &ih) == Ok &&
+            iw > 0 && ih > 0) {
+            if (w) *w = (int)iw;
+            if (h) *h = (int)ih;
+            ok = true;
+        }
+        Gdip::GdipDisposeImage((Gdiplus::GpImage*)bmp);
+    }
+    com_release((IUnknown*)st);
+    return ok;
+}
+
 void lms_img_draw_thumb(HDC dc, const lms_img_t* img, RECT rc) {
-    if (!dc || !img || !img->png || img->len <= 0 || img->w <= 0 || img->h <= 0) return;
+    /* 注意：这里不能要求 img->w/h 有效。学生端的 payload 是网络组装出来的，
+       w/h 属于"可缺省的元数据"；只凭 PNG 本身解码就能画。曾经因为
+       w/h 为 0 在这里直接 return，结果是缩略图格子全空白。 */
+    if (!dc || !img || !img->png || img->len <= 0) return;
+    if (img->len > LMS_MAX_IMG_BYTES) return;   /* 长度异常说明数据已被破坏，别硬解 */
     if (rc.right <= rc.left || rc.bottom <= rc.top) return;
     if (!lms_img_init()) return;
 
@@ -367,23 +411,35 @@ void lms_img_draw_thumb(HDC dc, const lms_img_t* img, RECT rc) {
 
     Gdiplus::GpBitmap* bmp = NULL;
     if (Gdip::GdipCreateBitmapFromStream(st, &bmp) == Ok && bmp) {
-        int w = rc.right - rc.left, hh = rc.bottom - rc.top;
-        double sx = (double)w / (double)img->w;
-        double sy = (double)hh / (double)img->h;
-        double s = sx < sy ? sx : sy;
-        int dw = (int)(img->w * s), dh = (int)(img->h * s);
-        if (dw < 1) dw = 1;
-        if (dh < 1) dh = 1;
-        int dx = rc.left + (w - dw) / 2;
-        int dy = rc.top + (hh - dh) / 2;
-
-        Gdiplus::GpGraphics* g = NULL;
-        if (Gdip::GdipCreateFromHDC(dc, &g) == Ok) {
-            Gdip::GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
-            Gdip::GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
-            Gdip::GdipDrawImageRectI(g, (Gdiplus::GpImage*)bmp, dx, dy, dw, dh);
-            Gdip::GdipDeleteGraphics(g);
+        UINT iw = 0, ih = 0;
+        Gdip::GdipGetImageWidth((Gdiplus::GpImage*)bmp, &iw);
+        Gdip::GdipGetImageHeight((Gdiplus::GpImage*)bmp, &ih);
+        if (!iw || !ih) {                 /* 取不到就退回元数据 */
+            iw = (img->w > 0) ? (UINT)img->w : 0;
+            ih = (img->h > 0) ? (UINT)img->h : 0;
         }
+
+        int w = rc.right - rc.left, hh = rc.bottom - rc.top;
+        if (iw && ih) {
+            double sx = (double)w / (double)iw;
+            double sy = (double)hh / (double)ih;
+            double s = sx < sy ? sx : sy;
+            int dw = (int)(iw * s), dh = (int)(ih * s);
+            if (dw < 1) dw = 1;
+            if (dh < 1) dh = 1;
+            int dx = rc.left + (w - dw) / 2;
+            int dy = rc.top + (hh - dh) / 2;
+
+            Gdiplus::GpGraphics* g = NULL;
+            if (Gdip::GdipCreateFromHDC(dc, &g) == Ok) {
+                Gdip::GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+                Gdip::GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
+                Gdip::GdipDrawImageRectI(g, (Gdiplus::GpImage*)bmp, dx, dy, dw, dh);
+                Gdip::GdipDeleteGraphics(g);
+            }
+        }
+    } else {
+        LOG_WARN("lms-img: thumb decode failed (%d bytes)", img->len);
     }
     if (bmp) Gdip::GdipDisposeImage((Gdiplus::GpImage*)bmp);
     com_release((IUnknown*)st);

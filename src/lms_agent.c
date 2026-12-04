@@ -868,6 +868,8 @@ typedef struct {
     int            rtf_len, rtf_got;
     int            img_n;
     int            img_len[LMS_MAX_MSG_IMG];
+    int            img_w[LMS_MAX_MSG_IMG];
+    int            img_h[LMS_MAX_MSG_IMG];
     int            img_got[LMS_MAX_MSG_IMG];
     int            total, got;
     char*          rtf;
@@ -937,6 +939,14 @@ static void rich_on_begin(const char* payload) {
     char lens[192] = "";
     lms_msg_get(payload, "img_len", lens, sizeof(lens));
     rich_parse_lens(lens, s_rich.img_len, LMS_MAX_MSG_IMG);
+
+    /* 宽高：老教师端不发这两个字段，解析不到就是全 0，
+       绘制时回退到"解码后再取尺寸"，不能当成错误。 */
+    char ws[192] = "", hs[192] = "";
+    lms_msg_get(payload, "img_w", ws, sizeof(ws));
+    lms_msg_get(payload, "img_h", hs, sizeof(hs));
+    if (ws[0]) rich_parse_lens(ws, s_rich.img_w, LMS_MAX_MSG_IMG);
+    if (hs[0]) rich_parse_lens(hs, s_rich.img_h, LMS_MAX_MSG_IMG);
 
     if (rtf_len > 0) {
         s_rich.rtf = (char*)malloc((size_t)rtf_len + 1);
@@ -1018,6 +1028,8 @@ static void rich_on_end(void) {
         pay->img[i].png = s_rich.img[i];
         s_rich.img[i] = NULL;
         pay->img[i].len = s_rich.img_len[i];
+        pay->img[i].w = s_rich.img_w[i];
+        pay->img[i].h = s_rich.img_h[i];
     }
 
     lms_ui_msg_t* m = (lms_ui_msg_t*)calloc(1, sizeof(*m));

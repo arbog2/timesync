@@ -36,6 +36,11 @@ int  lms_teachrich_img_get(int idx, lms_img_t* out);   /* 深拷贝，调用方 
 /* 图片条当前需要多高（没有图片时为 0）。 */
 int  lms_teachrich_bar_height(void);
 
+/* 图片条内容变化（粘贴/拖入/点击删除/清空）时回调。
+   界面必须靠它重排一次：图片条高度是算出来的，从 0 变成 N 行时
+   没人重排，条就一直是 0 高，表现为"粘贴图片没反应"。 */
+void lms_teachrich_set_change_cb(void (*fn)(void));
+
 /* 工具条按钮被点了：按控件 ID 施加格式。 */
 void lms_teachrich_on_command(HWND rich, int id);
 
@@ -46,7 +51,8 @@ void lms_teachrich_attach(HWND rich);
 int  lms_teachrich_import_clipboard(char* err, int errcap);
 int  lms_teachrich_import_file(const char* path, char* err, int errcap);
 
-/* 清空正文与图片（发送成功后调用）。 */
+/* 清空正文与图片。现行实现发送成功后**不**调用它（老师常连发相近内容），
+   只在面板销毁时由模块内部清理；保留导出接口以备"发送后清空"的开关。 */
 void lms_teachrich_reset(void);
 
 #ifdef __cplusplus
