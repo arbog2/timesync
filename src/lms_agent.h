@@ -49,6 +49,8 @@ bool lms_agent_checkin_state(char* cls, int ccap, char* name, int ncap,
 /* 整机重启没执行成功时由 UI 线程回报（无权限、系统拒绝）。
    教师端据此立刻标"重启失败"，不用等超时。 */
 void lms_agent_reboot_failed(const char* reason);
+/* 整机关机没执行成功时同上，回的是 SHUTDOWN_OS_ACK。 */
+void lms_agent_shutdown_failed(const char* reason);
 
 #ifdef __cplusplus
 }

@@ -3653,6 +3653,7 @@ typedef struct {
     char host[64];
     char cls[32];
     char name[32];
+    char mac[LMS_MAC_STR_LEN];   /* 空 = 不知道；唤醒要用它，落盘留到下次开程序 */
     bool online;            /* 运行态，不落盘 */
 } dev_ent_t;
 
@@ -3848,7 +3849,7 @@ static HWND s_updScopeAll;
 static HWND s_updScopeSel;
 static HWND s_updScopeHint;
 static int  s_updFootCard = -1;      /* 底部动作条卡片（卡片池下标） */
-static int  s_updColW[7] = { 150, 110, 150, 90, 56, 200, 90 };
+static int  s_updColW[7] = { 150, 110, 150, 90, 56, 200, 110 };
 
 /* 执行方式：全部行 vs 已勾选行。按钮本身不再分"选中/全部"两套，
    范围只由这一个控件决定，避免两个入口各说各话。 */
@@ -3957,7 +3958,7 @@ static void build_upd(HWND page) {
     style_list(s_updList);
 
     const WCHAR* cn[7] = { L"机器名", L"IP", L"班级 / 姓名", L"版本", L"架构",
-                           L"更新状态", L"重启电脑" };
+                           L"更新状态", L"重启 / 关机 / 唤醒" };
     for (int i = 0; i < 7; i++) {
         LVCOLUMNW c;
         ZeroMemory(&c, sizeof(c));
@@ -3985,7 +3986,7 @@ static void build_upd(HWND page) {
     s_updScopeHint = mk_label_ex(page, IDC_LMS_UPD_SCOPE_HINT, L"", 0, 0, 300, 20, 3);
     mk_label_ex(page, IDC_LMS_UPD_HINT,
         L"「下发」只传安装包，点「生效」才装；「重启」会重启整台电脑（签到中禁用）；"
-        L"「删除」只清列表，不动学生机。",
+        L"关机和单台重启走列表右键；「删除」只清列表，不动学生机。",
         0, 0, 700, 18, 3);
 }
 
@@ -4028,6 +4029,9 @@ static void dev_load(void) {
         if (t2) *t2++ = '\0';
         char* t3 = t2 ? strchr(t2, '\t') : NULL;
         if (t3) *t3++ = '\0';
+        /* 第 5 列是 MAC。老文件只有 4 列，读不到就留空——兼容旧 devices.tsv。 */
+        char* t4 = t3 ? strchr(t3, '\t') : NULL;
+        if (t4) *t4++ = '\0';
 
         dev_ent_t* d = &s_dev[s_dev_n++];
         memset(d, 0, sizeof(*d));
@@ -4035,6 +4039,7 @@ static void dev_load(void) {
         util_utf8_copy(d->host, sizeof(d->host), t1);
         util_utf8_copy(d->cls, sizeof(d->cls), t2 ? t2 : "");
         util_utf8_copy(d->name, sizeof(d->name), t3 ? t3 : "");
+        util_utf8_copy(d->mac, sizeof(d->mac), t4 ? t4 : "");
     }
     fclose(f);
     LOG_INFO("devices: loaded %d row(s)", s_dev_n);
@@ -4052,8 +4057,8 @@ static void dev_save(void) {
         return;
     }
     for (int i = 0; i < s_dev_n; i++)
-        fprintf(f, "%s\t%s\t%s\t%s\n", s_dev[i].ip, s_dev[i].host,
-                s_dev[i].cls, s_dev[i].name);
+        fprintf(f, "%s\t%s\t%s\t%s\t%s\n", s_dev[i].ip, s_dev[i].host,
+                s_dev[i].cls, s_dev[i].name, s_dev[i].mac);
     fclose(f);
 
     if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING))
@@ -4067,7 +4072,17 @@ static int dev_find(const char* ip) {
     return -1;
 }
 
-static int dev_add(const char* ip, const char* host, const char* cls, const char* name) {
+/* 按 MAC 找行：机器换了 IP（DHCP 重租）时靠它认回原来那一行，
+   否则同一个机器会在表里变成两行，一行"离线"一行"在线"。 */
+static int dev_find_mac(const char* mac) {
+    if (!mac || !mac[0]) return -1;
+    for (int i = 0; i < s_dev_n; i++)
+        if (s_dev[i].mac[0] && strcmp(s_dev[i].mac, mac) == 0) return i;
+    return -1;
+}
+
+static int dev_add(const char* ip, const char* host, const char* cls,
+                   const char* name, const char* mac) {
     if (s_dev_n >= LMS_MAX_PEERS) return -1;
     dev_ent_t* d = &s_dev[s_dev_n];
     memset(d, 0, sizeof(*d));
@@ -4075,6 +4090,7 @@ static int dev_add(const char* ip, const char* host, const char* cls, const char
     util_utf8_copy(d->host, sizeof(d->host), host && host[0] ? host : "-");
     util_utf8_copy(d->cls, sizeof(d->cls), cls ? cls : "");
     util_utf8_copy(d->name, sizeof(d->name), name ? name : "");
+    util_utf8_copy(d->mac, sizeof(d->mac), mac ? mac : "");
     return s_dev_n++;
 }
 
@@ -4176,6 +4192,15 @@ static void upd_scope_sync(void) {
 static void upd_fill(void) {
     if (!s_updList) return;
 
+    /* 老客户端 HELLO 不报 MAC，只能从邻居表补：30 秒扫一次就够，
+       扫太勤等于每秒调一次 GetIpNetTable，没必要。唤醒要用这份 MAC。 */
+    static DWORD s_macCapAt;
+    DWORD nowTick = GetTickCount();
+    if (!s_macCapAt || nowTick - s_macCapAt > 30000) {
+        s_macCapAt = nowTick;
+        lms_teacher_capture_macs();
+    }
+
     lms_peer_info_t rows[LMS_MAX_PEERS];
     int n = lms_teacher_snapshot(rows, LMS_MAX_PEERS);
     if (n < 0) n = 0;
@@ -4192,14 +4217,30 @@ static void upd_fill(void) {
         int di = dev_find(r->ip);
         if (di < 0) {
             if (dev_ignored(r->ip)) continue;   /* 老师刚删掉、机器还没下线 */
-            di = dev_add(r->ip, r->host, r->cls, r->name);
-            if (di < 0) continue;
-            s_dev[di].online = true;
-            dirty = true;
-            LOG_INFO("devices: new %s (%s)", r->ip, r->host);
-            continue;
+            /* 换过 IP 的老机器（DHCP 重租）：按 MAC 认回原来那一行，
+               只把 IP 改掉，不新增——否则唤醒后列表里会多出一台"新机器"。 */
+            di = dev_find_mac(r->mac);
+            if (di >= 0) {
+                util_utf8_copy(s_dev[di].ip, sizeof(s_dev[di].ip), r->ip);
+                LOG_INFO("devices: %s moved to %s (mac %s)", r->host, r->ip, r->mac);
+                dirty = true;
+            } else {
+                di = dev_add(r->ip, r->host, r->cls, r->name, r->mac);
+                if (di < 0) continue;
+                s_dev[di].online = true;
+                dirty = true;
+                LOG_INFO("devices: new %s (%s) mac %s", r->ip, r->host,
+                         r->mac[0] ? r->mac : "-");
+                continue;
+            }
         }
         s_dev[di].online = true;
+
+        /* MAC 是唤醒的唯一依据：上线一次就补一次，以后关机也能叫醒 */
+        if (r->mac[0] && strcmp(s_dev[di].mac, r->mac) != 0) {
+            util_utf8_copy(s_dev[di].mac, sizeof(s_dev[di].mac), r->mac);
+            dirty = true;
+        }
 
         /* 机器名/班级/姓名以在线时上报的为准（改名、换班） */
         if (strcmp(s_dev[di].host, r->host) != 0 && r->host[0]) {
@@ -4292,7 +4333,7 @@ static void upd_fill(void) {
             upd_state_text(r, w, 128);
             ListView_SetItemText(s_updList, i, 5, w);
 
-            /* 重启列：没参与过重启的显示 —，其余直接用状态文案 */
+            /* 重启/关机列：没参与过的显示 —，其余直接用状态文案 */
             WCHAR wr[128] = L"—";
             if (r->reboot_state != LMS_RB_IDLE && r->reboot_info[0])
                 u2w(r->reboot_info, wr, 128);
@@ -4309,20 +4350,36 @@ static void upd_fill(void) {
     if (s_updStat) {
         int q = 0, rdy = 0, done = 0, fail = 0, skip = 0;
         int rp = 0, rd = 0, rf = 0, rs = 0;
+        int sp = 0, sdn = 0, sf = 0, ss = 0;
+        int wp2 = 0, wd = 0, wf = 0, ws = 0;
         lms_teacher_update_stats(&q, &rdy, &done, &fail, &skip);
         lms_teacher_reboot_stats(&rp, &rd, &rf, &rs);
+        lms_teacher_shutdown_stats(&sp, &sdn, &sf, &ss);
+        lms_teacher_wol_stats(&wp2, &wd, &wf, &ws);
 
-        WCHAR st[384];
-        _snwprintf(st, 384,
+        WCHAR st[448];
+        _snwprintf(st, 448,
                    L"在线 %d 台 · 离线 %d 台 · 传输中 %d · 待生效 %d · 已生效 %d · 失败 %d · 跳过 %d",
                    online, total - online, q, rdy, done, fail, skip);
-        st[383] = L'\0';
-        /* 没有重启动作时不占地方，有才追加；先算长度，别把状态行写炸 */
+        st[447] = L'\0';
+        /* 没有重启/关机动作时不占地方，有才追加；先算长度，别把状态行写炸 */
         if (rp || rd || rf) {
             WCHAR rb[128];
             _snwprintf(rb, 128, L" · 重启中 %d · 已重启 %d · 失败 %d", rp, rd, rf);
             rb[127] = L'\0';
-            if (wcslen(st) + wcslen(rb) < 384) wcscat(st, rb);
+            if (wcslen(st) + wcslen(rb) < 448) wcscat(st, rb);
+        }
+        if (sp || sdn || sf) {
+            WCHAR sb[128];
+            _snwprintf(sb, 128, L" · 关机中 %d · 已关机 %d · 失败 %d", sp, sdn, sf);
+            sb[127] = L'\0';
+            if (wcslen(st) + wcslen(sb) < 448) wcscat(st, sb);
+        }
+        if (wp2 || wd || wf) {
+            WCHAR wb[128];
+            _snwprintf(wb, 128, L" · 唤醒中 %d · 已唤醒 %d · 失败 %d", wp2, wd, wf);
+            wb[127] = L'\0';
+            if (wcslen(st) + wcslen(wb) < 448) wcscat(st, wb);
         }
         SetWindowTextW(s_updStat, st);
     }
@@ -4500,14 +4557,17 @@ static void upd_apply(bool all) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 重启                                                                */
+/* 重启 / 关机                                                          */
 /* ------------------------------------------------------------------ */
 
-static void reboot_blocked_msg(void) {
+static void power_blocked_msg(bool shutdown) {
     MessageBoxW(s_hwnd,
-        L"签到进行中，不能重启学生电脑。\n\n"
-        L"重启会把学生正在操作的界面打断，签到也会中断。请先结束本次签到。",
-        L"无法重启", MB_ICONINFORMATION);
+        shutdown
+            ? L"签到进行中，不能关机。\n\n"
+              L"关机同样会打断学生正在操作的界面，签到也会中断。请先结束本次签到。"
+            : L"签到进行中，不能重启学生电脑。\n\n"
+              L"重启会把学生正在操作的界面打断，签到也会中断。请先结束本次签到。",
+        shutdown ? L"无法关机" : L"无法重启", MB_ICONINFORMATION);
 }
 
 /* 把目标机器名/列进确认框，最多 8 台：让老师点「是」之前看清打的是谁 */
@@ -4534,9 +4594,11 @@ static void reboot_targets_text(const lms_peer_info_t* rows, int cnt,
     }
 }
 
-static void reboot_send(const char** ipp, int n, bool all) {
+/* 关机和重启走同一套：先数在线目标（确认框里要报台数和机器名），
+   再确认，再下发。区别只在文案和最后调的接口，所以参数化而不是复制一份。 */
+static void power_send(bool shutdown, const char** ipp, int n, bool all) {
     /* 双击入口可能绕过按钮置灰（按钮每刷新一次才更新一次状态），这里再拦一道 */
-    if (lms_teacher_attend_active()) { reboot_blocked_msg(); return; }
+    if (lms_teacher_attend_active()) { power_blocked_msg(shutdown); return; }
 
     lms_peer_info_t rows[LMS_MAX_PEERS];
     int cnt = lms_teacher_snapshot(rows, LMS_MAX_PEERS);
@@ -4554,40 +4616,59 @@ static void reboot_send(const char** ipp, int n, bool all) {
     }
 
     if (total <= 0) {
-        MessageBoxW(s_hwnd, L"选中的机器都不在线。", L"无法重启", MB_ICONINFORMATION);
+        MessageBoxW(s_hwnd, L"选中的机器都不在线。",
+                    shutdown ? L"无法关机" : L"无法重启", MB_ICONINFORMATION);
         return;
     }
 
     WCHAR list[8 * 176 + 4];
     reboot_targets_text(rows, cnt, ipp, n, all, list, 8 * 176 + 4);
 
+    /* 关机比重启更"重"：机器不会自己回来，开机得靠人，文案必须说清这一条 */
     WCHAR q[1600];
     _snwprintf(q, 1600,
-        L"重启 %d 台电脑？\n\n%ls%s\n"
-        L"整台电脑会立即重启：未保存的作业、打开的文档都会丢失，\n"
-        L"重启后要重新登录，学生端才会重新连上。\n"
-        L"客户端低于 1.0.8 的机器会被静默跳过。",
+        shutdown
+            ? L"关闭 %d 台电脑？\n\n%ls%s\n"
+              L"整台电脑会立即关机：未保存的作业、打开的文档都会丢失。\n"
+              L"关机后不会自动开机，需要人工按电源键，学生端也随之退出。\n"
+              L"不支持关机的旧客户端会被静默跳过。"
+            : L"重启 %d 台电脑？\n\n%ls%s\n"
+              L"整台电脑会立即重启：未保存的作业、打开的文档都会丢失，\n"
+              L"重启后要重新登录，学生端才会重新连上。\n"
+              L"客户端低于 1.0.8 的机器会被静默跳过。",
         total, list, total > 8 ? L"…\n" : L"");
     q[1599] = L'\0';
 
     /* 默认焦点放「否」：这个动作不可撤回，而且会丢数据 */
-    if (MessageBoxW(s_hwnd, q, L"确认重启电脑",
+    if (MessageBoxW(s_hwnd, q, shutdown ? L"确认关闭电脑" : L"确认重启电脑",
                     MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
         return;
 
-    int r = lms_teacher_reboot(ipp, n, all);
-    if (r == -2) { reboot_blocked_msg(); return; }
+    int r = shutdown ? lms_teacher_shutdown(ipp, n, all)
+                     : lms_teacher_reboot(ipp, n, all);
+    if (r == -2) { power_blocked_msg(shutdown); return; }
     if (r <= 0) {
         MessageBoxW(s_hwnd,
-            L"没有可重启的机器。\n\n"
-            L"客户端低于 1.0.8 的机器会被静默跳过，需要先通过「批量更新」升级一轮。",
+            shutdown
+                ? L"没有可关机的机器。\n\n"
+                  L"不支持关机的旧客户端会被静默跳过，需要先通过「批量更新」升级一轮。"
+                : L"没有可重启的机器。\n\n"
+                  L"客户端低于 1.0.8 的机器会被静默跳过，需要先通过「批量更新」升级一轮。",
             L"未下发", MB_ICONINFORMATION);
         return;
     }
     upd_fill();
 }
 
-static void upd_reboot(bool all) {
+static void reboot_send(const char** ipp, int n, bool all) {
+    power_send(false, ipp, n, all);
+}
+
+static void shutdown_send(const char** ipp, int n, bool all) {
+    power_send(true, ipp, n, all);
+}
+
+static void upd_power(bool shutdown, bool all) {
     char ips[LMS_MAX_PEERS][46];
     int n = 0;
     const char* ipp[LMS_MAX_PEERS];
@@ -4596,19 +4677,30 @@ static void upd_reboot(bool all) {
         n = upd_collect(ips, LMS_MAX_PEERS);
         if (n <= 0) {
             MessageBoxW(s_hwnd,
-                L"执行方式是「选中」，但列表里还没勾选机器。\n\n"
-                L"先勾选要重启的机器，或把执行方式切到「全部」。",
+                shutdown
+                    ? L"执行方式是「选中」，但列表里还没勾选机器。\n\n"
+                      L"先勾选要关机的机器，或把执行方式切到「全部」。"
+                    : L"执行方式是「选中」，但列表里还没勾选机器。\n\n"
+                      L"先勾选要重启的机器，或把执行方式切到「全部」。",
                 L"没有目标", MB_ICONINFORMATION);
             return;
         }
     }
     for (int i = 0; i < n; i++) ipp[i] = ips[i];
 
-    reboot_send(ipp, n, all);
+    power_send(shutdown, ipp, n, all);
 }
 
-/* 上课管理列表：右键单台重启。老师盯着某台机器时不必切到批量管理页。 */
-static void reboot_one(void) {
+static void upd_reboot(bool all) {
+    upd_power(false, all);
+}
+
+static void upd_shutdown(bool all) {
+    upd_power(true, all);
+}
+
+/* 上课管理列表：右键单台重启/关机。老师盯着某台机器时不必切到批量管理页。 */
+static void power_one(bool shutdown) {
     int item = ListView_GetNextItem(s_list, -1, LVNI_SELECTED);
     if (item < 0) {
         MessageBoxW(s_hwnd, L"请先在列表里选中一台机器。", L"提示", MB_ICONINFORMATION);
@@ -4619,7 +4711,188 @@ static void reboot_one(void) {
     if (!ip[0]) return;
 
     const char* ipp[1] = { ip };
-    reboot_send(ipp, 1, false);
+    power_send(shutdown, ipp, 1, false);
+}
+
+/* ------------------------------------------------------------------ */
+/* 唤醒（Wake-on-LAN）                                                  */
+/* ------------------------------------------------------------------ */
+
+/* 几十台同时打广播会把交换机端口刷一下，秒级节流放在教师端。
+   唤醒没有"学生端自己错峰"这一环，只能靠这里分批发。 */
+#define WOL_PER_TICK 8
+
+static char s_wolQ[LMS_MAX_PEERS][46];
+static char s_wolQMac[LMS_MAX_PEERS][LMS_MAC_STR_LEN];
+static int  s_wolQn, s_wolQpos;
+
+/* 每一秒的 UI tick 调一次：放 8 台出去，剩下的排队 */
+static void wol_drain(void) {
+    if (s_wolQpos >= s_wolQn) return;
+
+    const char* ips[WOL_PER_TICK];
+    const char* macs[WOL_PER_TICK];
+    int k = 0;
+    while (k < WOL_PER_TICK && s_wolQpos < s_wolQn) {
+        ips[k]  = s_wolQ[ s_wolQpos];
+        macs[k] = s_wolQMac[s_wolQpos];
+        s_wolQpos++;
+        k++;
+    }
+    lms_teacher_wol(ips, macs, k);
+}
+
+/* 把一批目标排进队列并立刻发第一批。ips/macs 由调用方从设备表取，
+   教师端重启后机器没上线也能唤醒。 */
+static void wol_dispatch(char (*ips)[46], char (*macs)[LMS_MAC_STR_LEN],
+                         int n, int noMac) {
+    WCHAR list[8 * 176 + 4];
+    list[0] = L'\0';
+    for (int i = 0, shown = 0; i < n && shown < 8; i++, shown++) {
+        WCHAR wh[64] = L"", wi[64] = L"", one[176];
+        int di = dev_find(ips[i]);
+        char host[64] = "";
+        if (di >= 0) util_utf8_copy(host, sizeof(host), s_dev[di].host);
+        u2w(host[0] ? host : "-", wh, 64);
+        u2w(ips[i], wi, 64);
+        _snwprintf(one, 176, L"%ls（%ls）\n", wh, wi);
+        one[175] = L'\0';
+        wcsncat(list, one, (size_t)(8 * 176 + 4) - wcslen(list) - 1);
+    }
+
+    WCHAR q[1600];
+    _snwprintf(q, 1600,
+        L"唤醒 %d 台电脑？\n\n%ls%s\n"
+        L"魔术包从教师机网卡广播出去：只有开了网络唤醒的**有线**机器能收到，\n"
+        L"跨网段、无线网卡、插排断电的机器都叫不醒。\n"
+        L"唤醒没有回执，3 分钟内自己连上来的才算成功。%s",
+        n, list, n > 8 ? L"…\n" : L"",
+        noMac > 0 ? L"\n另有机器缺 MAC 记录，会被跳过。" : L"");
+    q[1599] = L'\0';
+
+    if (MessageBoxW(s_hwnd, q, L"确认唤醒电脑",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        return;
+
+    s_wolQn = s_wolQpos = 0;
+    for (int i = 0; i < n && s_wolQn < LMS_MAX_PEERS; i++) {
+        util_utf8_copy(s_wolQ[s_wolQn], sizeof(s_wolQ[0]), ips[i]);
+        util_utf8_copy(s_wolQMac[s_wolQn], sizeof(s_wolQMac[0]), macs[i]);
+        s_wolQn++;
+    }
+
+    int sent = 0;
+    if (s_wolQn > 0) {
+        /* 先把第一批发出去，别让老师等下一个 tick */
+        const char* ips1[WOL_PER_TICK];
+        const char* macs1[WOL_PER_TICK];
+        int k = 0;
+        while (k < WOL_PER_TICK && s_wolQpos < s_wolQn) {
+            ips1[k]  = s_wolQ[ s_wolQpos];
+            macs1[k] = s_wolQMac[s_wolQpos];
+            s_wolQpos++;
+            k++;
+        }
+        sent = lms_teacher_wol(ips1, macs1, k);
+    }
+
+    if (sent <= 0 && noMac >= s_wolQn) {
+        MessageBoxW(s_hwnd,
+            L"这些机器都还没有 MAC 记录，发不出魔术包。\n\n"
+            L"让它们在教师端正常在线过一次即可自动记下；\n"
+            L"机器已经关掉的，只能去设备表手工补 MAC。",
+            L"未下发", MB_ICONINFORMATION);
+        return;
+    }
+    upd_fill();
+}
+
+/* 批量管理页：全部 = 设备表里所有离线机器；选中 = 勾选的那些。 */
+static void wol_send(bool all) {
+    char selIps[LMS_MAX_PEERS][46];
+    int selN = 0;
+
+    if (!all) {
+        selN = upd_collect(selIps, LMS_MAX_PEERS);
+        if (selN <= 0) {
+            MessageBoxW(s_hwnd,
+                L"执行方式是「选中」，但列表里还没勾选机器。\n\n"
+                L"先勾选要唤醒的机器，或把执行方式切到「全部」。",
+                L"没有目标", MB_ICONINFORMATION);
+            return;
+        }
+    }
+
+    static char ips[LMS_MAX_PEERS][46];
+    static char macs[LMS_MAX_PEERS][LMS_MAC_STR_LEN];
+    int n = 0, noMac = 0, online = 0;
+
+    for (int i = 0; i < s_dev_n && n < LMS_MAX_PEERS; i++) {
+        dev_ent_t* d = &s_dev[i];
+        if (!all) {
+            bool hit = false;
+            for (int k = 0; k < selN; k++)
+                if (strcmp(selIps[k], d->ip) == 0) { hit = true; break; }
+            if (!hit) continue;
+        }
+        if (d->online) { online++; continue; }   /* 正在跑，不打扰 */
+
+        util_utf8_copy(ips[n], sizeof(ips[0]), d->ip);
+        util_utf8_copy(macs[n], sizeof(macs[0]), d->mac);
+        if (!d->mac[0]) noMac++;
+        n++;
+    }
+
+    if (n <= 0) {
+        MessageBoxW(s_hwnd,
+            all ? L"设备表里没有离线的机器。"
+                : (online > 0 ? L"选中的机器都在线，不需要唤醒。"
+                              : L"选中的行在设备表里找不到。"),
+            L"没有目标", MB_ICONINFORMATION);
+        return;
+    }
+
+    wol_dispatch(ips, macs, n, noMac);
+}
+
+/* 上课管理页：右键单台唤醒。MAC 从设备表取，取不到再问运行态快照。 */
+static void wol_one(void) {
+    int item = ListView_GetNextItem(s_list, -1, LVNI_SELECTED);
+    if (item < 0) {
+        MessageBoxW(s_hwnd, L"请先在列表里选中一台机器。", L"提示", MB_ICONINFORMATION);
+        return;
+    }
+    char ip[64] = "";
+    list_text(item, 2, ip, sizeof(ip));
+    if (!ip[0]) return;
+
+    static char ips[2][46];
+    static char macs[2][LMS_MAC_STR_LEN];
+    util_utf8_copy(ips[0], sizeof(ips[0]), ip);
+    macs[0][0] = '\0';
+
+    int di = dev_find(ip);
+    if (di >= 0) util_utf8_copy(macs[0], sizeof(macs[0]), s_dev[di].mac);
+
+    if (!macs[0][0]) {
+        lms_peer_info_t rows[LMS_MAX_PEERS];
+        int n = lms_teacher_snapshot(rows, LMS_MAX_PEERS);
+        for (int i = 0; i < n; i++)
+            if (strcmp(rows[i].ip, ip) == 0 && rows[i].mac[0]) {
+                util_utf8_copy(macs[0], sizeof(macs[0]), rows[i].mac);
+                break;
+            }
+    }
+
+    if (!macs[0][0]) {
+        MessageBoxW(s_hwnd,
+            L"这台机器还没有 MAC 记录，发不出魔术包。\n\n"
+            L"让它在教师端正常在线过一次即可自动记下。",
+            L"无法唤醒", MB_ICONINFORMATION);
+        return;
+    }
+
+    wol_dispatch(ips, macs, 1, 0);
 }
 
 static void reboot_menu(void) {
@@ -4645,13 +4918,17 @@ static void reboot_menu(void) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     AppendMenuW(menu, MF_STRING, 1, L"重启此电脑");
+    AppendMenuW(menu, MF_STRING, 2, L"关机");
+    AppendMenuW(menu, MF_STRING, 3, L"唤醒");
     SetForegroundWindow(s_hwnd);
 
     int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                   pt.x, pt.y, 0, s_hwnd, NULL);
     DestroyMenu(menu);
 
-    if (cmd == 1) reboot_one();
+    if (cmd == 1) power_one(false);
+    else if (cmd == 2) power_one(true);
+    else if (cmd == 3) wol_one();
 }
 
 /* 删除设备记录：列表和 devices.tsv 一起删。all 时清空整张表。
@@ -4704,7 +4981,7 @@ static void dev_delete(bool all) {
     }
 }
 
-/* 批量管理列表右键：下发 / 生效 / 重启 / 删除，动作都作用在当前选中上 */
+/* 批量管理列表右键：下发 / 生效 / 重启 / 关机 / 唤醒 / 删除，动作都作用在当前选中上 */
 static void upd_menu(void) {
     if (!s_updList) return;
 
@@ -4733,8 +5010,11 @@ static void upd_menu(void) {
     AppendMenuW(menu, MF_STRING | dis, 1, L"下发更新到选中");
     AppendMenuW(menu, MF_STRING | dis, 2, L"生效");
     AppendMenuW(menu, MF_STRING | disReboot, 3, L"重启电脑");
+    AppendMenuW(menu, MF_STRING | disReboot, 4, L"关机");
+    /* 唤醒不受签到限制：机器本来就是关着的，跟签到互不影响 */
+    AppendMenuW(menu, MF_STRING | dis, 5, L"唤醒");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING | dis, 4, L"从列表删除");
+    AppendMenuW(menu, MF_STRING | dis, 6, L"从列表删除");
 
     SetForegroundWindow(s_hwnd);
     int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -4745,7 +5025,9 @@ static void upd_menu(void) {
     case 1: upd_start(false); break;
     case 2: upd_apply(false); break;
     case 3: upd_reboot(false); break;
-    case 4: dev_delete(false); break;
+    case 4: upd_shutdown(false); break;
+    case 5: wol_send(false); break;
+    case 6: dev_delete(false); break;
     default: break;
     }
 }
@@ -4847,13 +5129,13 @@ static LRESULT CALLBACK TeachProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             stu_edit_selected();
             return 0;
         }
-        /* 单台重启入口：上课管理列表右键。必须走 NM_RCLICK 而不是
+        /* 单台重启/关机入口：上课管理列表右键。必须走 NM_RCLICK 而不是
            WM_CONTEXTMENU——列表控件自己会吞掉后者。 */
         if (nh->idFrom == IDC_LMS_LIST && nh->code == NM_RCLICK) {
             reboot_menu();
             return 0;
         }
-        /* 批量管理列表右键：下发 / 生效 / 重启 / 删除，动作都作用在当前选中上 */
+        /* 批量管理列表右键：下发 / 生效 / 重启 / 关机 / 唤醒 / 删除，动作都作用在当前选中上 */
         if (nh->idFrom == IDC_LMS_UPD_LIST && nh->code == NM_RCLICK) {
             upd_menu();
             return 0;
@@ -4890,6 +5172,7 @@ static LRESULT CALLBACK TeachProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             update_stats();
             upd_fill();          /* 更新页与在线状态同步刷新 */
+            wol_drain();         /* 唤醒分批：一次最多放 8 台出去 */
         }
         return 0;
 

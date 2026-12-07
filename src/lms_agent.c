@@ -49,6 +49,7 @@ static struct {
     char        myUser[64];
     char        myIp[46];
     char        myIps[256];
+    char        myMac[LMS_MAC_STR_LEN];   /* 与 myIp 同一块网卡的 MAC，空=取不到 */
 
     volatile LONG reconnectSeq;
     volatile LONG dropConn;        /* UI 请求断开：连接线程看到后自己关 socket */
@@ -77,9 +78,14 @@ static void a2u(const char* in, char* out, int cap) {
     out[cap - 1] = '\0';
 }
 
-static void collect_ips(char* first, int cap1, char* all, int cap2) {
+/* 取本机 IPv4 与网卡 MAC。first 是主 IP（也是上报给教师端的那个），
+   mac 取与 first 同一块网卡的物理地址——教师端要拿它发 WoL 魔术包，
+   取错网卡（比如取到虚拟网卡）发的包永远叫不醒机器。 */
+static void collect_ips(char* first, int cap1, char* all, int cap2,
+                        char* mac, int mac_cap) {
     first[0] = '\0';
     all[0] = '\0';
+    if (mac_cap > 0) mac[0] = '\0';
 
     ULONG size = 16 * 1024;
     IP_ADAPTER_ADDRESSES* buf = NULL;
@@ -112,6 +118,14 @@ static void collect_ips(char* first, int cap1, char* all, int cap2) {
             if (!first[0]) {
                 strncpy(first, ip, cap1 - 1);
                 first[cap1 - 1] = '\0';
+                /* 主 IP 落定，顺手记这块网卡的 MAC（6 字节，不足视为取不到） */
+                if (mac_cap > 0 && aa->PhysicalAddressLength == 6) {
+                    _snprintf(mac, mac_cap, "%02X-%02X-%02X-%02X-%02X-%02X",
+                              aa->PhysicalAddress[0], aa->PhysicalAddress[1],
+                              aa->PhysicalAddress[2], aa->PhysicalAddress[3],
+                              aa->PhysicalAddress[4], aa->PhysicalAddress[5]);
+                    mac[mac_cap - 1] = '\0';
+                }
             }
             if (strlen(all) + 1 < (size_t)cap2) {
                 if (all[0]) strncat(all, ",", (size_t)cap2 - strlen(all) - 1);
@@ -128,7 +142,8 @@ static void refresh_identity(void) {
     if (GetComputerNameA(tmp, &n)) a2u(tmp, a.myHost, sizeof(a.myHost));
     tmp[0] = '\0'; n = sizeof(tmp);
     if (GetUserNameA(tmp, &n)) a2u(tmp, a.myUser, sizeof(a.myUser));
-    collect_ips(a.myIp, sizeof(a.myIp), a.myIps, sizeof(a.myIps));
+    collect_ips(a.myIp, sizeof(a.myIp), a.myIps, sizeof(a.myIps),
+                a.myMac, sizeof(a.myMac));
 }
 
 /* ------------------------------------------------------------------ */
@@ -320,16 +335,22 @@ bool lms_agent_checkin_state(char* cls, int ccap, char* name, int ncap,
 }
 
 /* UI 线程调关机 API 失败时补一个失败回执：教师端立刻能标"重启失败"，
-   不用干等 5 分钟超时。 */
-void lms_agent_reboot_failed(const char* reason) {
+   不用干等 5 分钟超时。关机同理，走同一个出口，只是报文类型不同。 */
+static void power_failed(const char* reason, bool shutdown) {
+    const char* def = shutdown ? "关机失败" : "重启失败";
+
     lms_msg_t m;
-    lms_msg_init(&m, LMS_T_REBOOT_OS_ACK);
+    lms_msg_init(&m, shutdown ? LMS_T_SHUTDOWN_OS_ACK : LMS_T_REBOOT_OS_ACK);
     lms_msg_add_int(&m, "ok", 0);
-    lms_msg_add(&m, "reason", reason && reason[0] ? reason : "重启失败");
+    lms_msg_add(&m, "reason", reason && reason[0] ? reason : def);
     send_msg(&m);
     lms_msg_free(&m);
-    LOG_WARN("lms: os reboot failed: %s", reason && reason[0] ? reason : "-");
+    LOG_WARN("lms: os %s failed: %s", shutdown ? "shutdown" : "reboot",
+             reason && reason[0] ? reason : "-");
 }
+
+void lms_agent_reboot_failed(const char* reason) { power_failed(reason, false); }
+void lms_agent_shutdown_failed(const char* reason) { power_failed(reason, true); }
 
 /* 只置标志，不在这里关 socket。
    连接线程此刻可能正阻塞在 select/recv 里用着这个句柄；从 UI 线程把它关掉，
@@ -1050,6 +1071,32 @@ static void rich_on_end(void) {
     }
 }
 
+/* 教师端要求整机重启 / 关机：先回执，再交给 UI 线程按错峰秒数执行。
+   两个动作只差报文类型和目标 WM_ 消息，其余（错峰、签到拒绝）完全一致，
+   合成一处，免得日后只改了一边。 */
+static void handle_power_req(const char* payload, bool shutdown) {
+    int delay = lms_msg_get_int(payload, "delay", 0);
+    if (delay < 0) delay = 0;
+    if (delay > 10) delay = 10;
+
+    bool refuse = a.inCheckin;
+    lms_msg_t r;
+    lms_msg_init(&r, shutdown ? LMS_T_SHUTDOWN_OS_ACK : LMS_T_REBOOT_OS_ACK);
+    lms_msg_add_int(&r, "ok", refuse ? 0 : 1);
+    if (refuse) lms_msg_add(&r, "reason", shutdown ? "签到中，拒绝关机" : "签到中，拒绝重启");
+    send_msg(&r);
+    lms_msg_free(&r);
+
+    if (refuse) {
+        LOG_WARN("lms: os %s refused (checkin in progress)", shutdown ? "shutdown" : "reboot");
+        return;
+    }
+    LOG_INFO("lms: os %s requested by teacher (delay %ds)", shutdown ? "shutdown" : "reboot", delay);
+    /* 网络线程不能调关机 API：交给 UI 线程，失败时它再回一个 ok=0 */
+    if (a.hwnd)
+        PostMessage(a.hwnd, shutdown ? WM_LMS_SHUTDOWN : WM_LMS_REBOOT, (WPARAM)delay, 0);
+}
+
 static void dispatch(const char* payload) {
     const char* type = lms_msg_type(payload);
 
@@ -1175,30 +1222,8 @@ static void dispatch(const char* payload) {
         a.nextRetry = GetTickCount() + 15000;
         return;
     }
-    if (strcmp(type, LMS_T_REBOOT_OS) == 0) {
-        /* 先回执再重启：教师端要能区分"没收到"和"收到了但没重启"。
-           回执在本线程立即发（send_payload 直接写 socket），不受关机影响。 */
-        int delay = lms_msg_get_int(payload, "delay", 0);
-        if (delay < 0) delay = 0;
-        if (delay > 10) delay = 10;
-
-        bool refuse = a.inCheckin;
-        lms_msg_t r;
-        lms_msg_init(&r, LMS_T_REBOOT_OS_ACK);
-        lms_msg_add_int(&r, "ok", refuse ? 0 : 1);
-        if (refuse) lms_msg_add(&r, "reason", "签到中，拒绝重启");
-        send_msg(&r);
-        lms_msg_free(&r);
-
-        if (refuse) {
-            LOG_WARN("lms: os reboot refused (checkin in progress)");
-            return;
-        }
-        LOG_INFO("lms: os reboot requested by teacher (delay %ds)", delay);
-        /* 网络线程不能调关机 API：交给 UI 线程，失败时它再回一个 ok=0 */
-        if (a.hwnd) PostMessage(a.hwnd, WM_LMS_REBOOT, (WPARAM)delay, 0);
-        return;
-    }
+    if (strcmp(type, LMS_T_REBOOT_OS) == 0)   { handle_power_req(payload, false); return; }
+    if (strcmp(type, LMS_T_SHUTDOWN_OS) == 0) { handle_power_req(payload, true);  return; }
 
     LOG_DEBUG("lms: unknown message type '%s'", type);
 }
@@ -1266,9 +1291,12 @@ static bool try_connect(void) {
     util_self_build(selfBuild, sizeof(selfBuild));
     lms_msg_add(&m, "build", selfBuild[0] ? selfBuild : "0.0.0.0");
     lms_msg_add(&m, "arch", util_arch());
+    /* 网卡 MAC：教师端发 WoL 魔术包用，也拿来在 DHCP 换 IP 后认回同一台机器。
+       没有这个字段的老教师端会直接忽略。 */
+    if (a.myMac[0]) lms_msg_add(&m, "mac", a.myMac);
     /* 能力声明：教师端据此判断能否保证撤回生效（老学生端不发这个字段） */
     lms_msg_add(&m, "cap", LMS_CAP_RECALL "," LMS_CAP_UPDATE "," LMS_CAP_REBOOT_OS
-                "," LMS_CAP_RICHMSG);
+                "," LMS_CAP_SHUTDOWN_OS "," LMS_CAP_RICHMSG);
     /* 进程启动时刻 + 本次开机时刻（unix 秒）：教师端判"整机重启完成"用。
        只看"断线又上线"会把网络抖动当成重启成功；只看进程启动时刻，
        客户端崩溃被看门狗拉回来也会被当成重启。两个都变才算真重启。 */

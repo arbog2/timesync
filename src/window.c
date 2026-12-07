@@ -44,6 +44,7 @@ static HFONT         s_hFont = NULL;
 #define TIMER_TRAY_RETRY 97
 #define TIMER_ONCE_RESULT 98
 #define TIMER_REBOOT 95
+#define TIMER_SHUTDOWN 94
 
 /* 水印自检间隔。切主题/explorer 重排 Z 序是低频事件，5 秒足够快，
    又不至于让"遍历一次 Z 序"变成可测的负担。 */
@@ -1467,12 +1468,13 @@ static void build_ui(HWND hwnd){
 }
 
 // ---- 窗口过程 ----
-/* 教师端要求重启整机：启用「关闭系统」特权后调用系统关机 API。
+/* 教师端要求整机重启 / 关机：启用「关闭系统」特权后调用系统关机 API。
    普通用户在 Windows 上默认就持有这条权限，不需要管理员；只有在组策略
    把 SeShutdownPrivilege 收走的环境里才会失败，那种情况回一个 ok=0，
-   教师端立刻标"重启失败"，而不是让老师干等 5 分钟超时。
+   教师端立刻标"重启失败"/"关机失败"，而不是让老师干等超时。
 
-   0 秒 + 强制 + 重启：机房无人值守，给倒计时只会被学生点"取消"。 */
+   0 秒 + 强制：机房无人值守，给倒计时只会被学生点"取消"。
+   最后一个参数（是否重启）就是两条路唯一的区别。 */
 
 /* WIN32_LEAN_AND_MEAN 下这几个关机原因常量不一定可见，按 SDK 的取值补一份 */
 #ifndef SHTDN_REASON_MAJOR_MAINTENANCE
@@ -1485,7 +1487,12 @@ static void build_ui(HWND hwnd){
 #define SHTDN_REASON_FLAG_PLANNED       0x80000000
 #endif
 
-static void os_reboot(void) {
+static void power_failed_report(bool restart, const char* reason) {
+    if (restart) lms_agent_reboot_failed(reason);
+    else         lms_agent_shutdown_failed(reason);
+}
+
+static void os_power(bool restart) {
     HANDLE tok = NULL;
     bool priv = false;
 
@@ -1506,22 +1513,26 @@ static void os_reboot(void) {
     }
 
     if (!priv) {
-        LOG_ERROR("reboot: enable SeShutdownPrivilege failed err=%lu", GetLastError());
-        lms_agent_reboot_failed("没有关机权限");
+        LOG_ERROR("%s: enable SeShutdownPrivilege failed err=%lu",
+                  restart ? "reboot" : "shutdown", GetLastError());
+        power_failed_report(restart, "没有关机权限");
         return;
     }
 
     WCHAR msg[128] = L"";
-    utf8_to_w("教师端要求重启本机", msg, 128);
+    utf8_to_w(restart ? "教师端要求重启本机" : "教师端要求关闭本机", msg, 128);
 
-    if (!InitiateSystemShutdownExW(NULL, msg, 0, TRUE, TRUE,
+    /* rebootAfterShutdown 取 restart：TRUE 是重启，FALSE 是关机（不会再自动开机）。 */
+    if (!InitiateSystemShutdownExW(NULL, msg, 0, TRUE, restart,
             SHTDN_REASON_MAJOR_MAINTENANCE | SHTDN_REASON_MINOR_OTHER |
             SHTDN_REASON_FLAG_PLANNED)) {
-        LOG_ERROR("reboot: InitiateSystemShutdownEx failed err=%lu", GetLastError());
-        lms_agent_reboot_failed("系统拒绝重启");
+        LOG_ERROR("%s: InitiateSystemShutdownEx failed err=%lu",
+                  restart ? "reboot" : "shutdown", GetLastError());
+        power_failed_report(restart, restart ? "系统拒绝重启" : "系统拒绝关机");
         return;
     }
-    LOG_INFO("reboot: system restart initiated");
+    LOG_INFO("%s: system %s initiated", restart ? "reboot" : "shutdown",
+             restart ? "restart" : "poweroff");
 }
 
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
@@ -1782,7 +1793,17 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
                     LOG_WARN("reboot: aborted, checkin started while waiting");
                     lms_agent_reboot_failed("签到中，拒绝重启");
                 } else {
-                    os_reboot();
+                    os_power(true);
+                }
+            }
+            else if (wp==TIMER_SHUTDOWN) {
+                KillTimer(hwnd, TIMER_SHUTDOWN);
+                /* 同重启：排队期间开了签到就放弃，别把锁屏卡片一起关掉 */
+                if (lms_agent_in_checkin()) {
+                    LOG_WARN("shutdown: aborted, checkin started while waiting");
+                    lms_agent_shutdown_failed("签到中，拒绝关机");
+                } else {
+                    os_power(false);
                 }
             }
             else if (wp==99) { KillTimer(hwnd, 99); refresh_service_status(hwnd); }
@@ -1817,6 +1838,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
                 if (delay < 0) delay = 0;
                 if (delay > 10) delay = 10;
                 SetTimer(hwnd, TIMER_REBOOT, (UINT)(delay * 1000 + 800), NULL);
+            }
+            return 0;
+        case WM_LMS_SHUTDOWN:
+            /* 老师要求关机：排队逻辑与重启完全一致，只有最后调用的 API 不同 */
+            {
+                int delay = (int)wp;
+                if (delay < 0) delay = 0;
+                if (delay > 10) delay = 10;
+                SetTimer(hwnd, TIMER_SHUTDOWN, (UINT)(delay * 1000 + 800), NULL);
             }
             return 0;
         case WM_STARTUP_DONE: {

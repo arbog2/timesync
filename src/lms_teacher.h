@@ -36,9 +36,11 @@ typedef struct {
     int  upd_state;        /* LMS_UPD_* */
     int  upd_pct;
     char upd_info[96];
-    /* 批量重启 */
+    /* 批量重启 / 关机 / 唤醒：同一套状态机，靠 power_kind 区分 */
     int  reboot_state;     /* LMS_RB_* */
+    int  power_kind;       /* LMS_PWR_REBOOT / LMS_PWR_SHUTDOWN / LMS_PWR_WOL */
     char reboot_info[96];
+    char mac[LMS_MAC_STR_LEN];   /* 空 = 还没拿到，唤醒会跳过并提示 */
 } lms_peer_info_t;
 
 bool lms_teacher_start(HWND notify, config_t* cfg, task_state_t* state,
@@ -134,6 +136,27 @@ void lms_teacher_update_stats(int* total, int* ready, int* done, int* failed, in
 int  lms_teacher_reboot(const char** ips, int n, bool all);
 /* 汇总：下发中 / 已重启 / 失败 / 跳过 */
 void lms_teacher_reboot_stats(int* pending, int* done, int* failed, int* skipped);
+
+/* 批量关机（整机断电停机，不是注销/休眠）。
+   与 lms_teacher_reboot 同样的前置条件（签到中返回 -2、目标要在线），
+   但要求 shutdownos 能力位；没声明的老客户端静默跳过。
+   关机后机器不会自己回来，所以学生端 ack 成功即记为完成，不等重连。
+   返回实际下发台数；-1 没有在线目标；-2 签到进行中。 */
+int  lms_teacher_shutdown(const char** ips, int n, bool all);
+/* 汇总：下发中 / 已关机 / 失败 / 跳过（只统计关机这条线） */
+void lms_teacher_shutdown_stats(int* pending, int* done, int* failed, int* skipped);
+
+/* 远程唤醒（Wake-on-LAN）。ips/macs 一一对应，由调用方（设备表）给：
+   教师端重启后、机器还没上线也能唤醒，不依赖本进程见过它。
+   只对离线目标生效，在线的直接跳过；签到不做拦截。
+   学生端此时是关着的，没有任何报文交互，也没有回执——
+   成功靠 180 秒内它自己发 HELLO 回来判定（状态变「已唤醒」）。
+   mac 为空的记「缺 MAC」跳过。返回实际发出广播的台数。 */
+int  lms_teacher_wol(const char* const* ips, const char* const* macs, int n);
+/* 汇总：等待上线 / 已唤醒 / 失败 / 跳过（只统计唤醒这条线） */
+void lms_teacher_wol_stats(int* pending, int* done, int* failed, int* skipped);
+/* 立刻扫一遍邻居表，把缺的 MAC 补进 peer（关机/重启前会自动调用一次）。 */
+void lms_teacher_capture_macs(void);
 
 /* 名单 */
 bool lms_teacher_roster_load(const char* path, char* err, int errcap);

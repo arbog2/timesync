@@ -1,6 +1,6 @@
 #include <winsock2.h>
 #include <windows.h>
-#include <iphlpapi.h>
+#include <iphlpapi.h>   /* GetIpNetTable：取邻居表里的 MAC */
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -86,6 +86,7 @@ typedef struct {
     char   sid[32];
     char   build[32];       /* HELLO 上报的 exe 文件版本，更新匹配用 */
     char   arch[8];         /* HELLO 上报的进程架构 x64/x86 */
+    char   mac[LMS_MAC_STR_LEN];   /* HELLO 上报的网卡 MAC；发 WoL、换 IP 认人用 */
     int    boot;            /* HELLO 上报的进程启动时刻（unix 秒），判重启用 */
     int    sysboot;         /* HELLO 上报的本次开机时刻（unix 秒），判整机重启用 */
     bool   in_roster;
@@ -103,10 +104,12 @@ typedef struct {
     int    upd_try;         /* 当前块已重发次数 */
     char   upd_reason[64];  /* 失败/跳过原因 */
 
-    /* 批量重启整机：下发那一刻的进程启动时刻与开机时刻。
+    /* 批量重启 / 关机：下发那一刻的进程启动时刻与开机时刻。
        两个都变了才算真重启——只比进程启动时刻，客户端崩溃被看门狗
-       拉回来也会被当成重启成功；只比开机时刻，改系统时钟又会误判。 */
+       拉回来也会被当成重启成功；只比开机时刻，改系统时钟又会误判。
+       关机复用这套字段，power_kind 区分是哪种动作。 */
     int    reboot_state;    /* LMS_RB_* */
+    int    power_kind;      /* LMS_PWR_REBOOT / LMS_PWR_SHUTDOWN */
     int    reboot_boot;
     int    reboot_sysboot;
     DWORD  reboot_at;
@@ -423,9 +426,13 @@ static void handle_upd_ack(lms_peer_t* p, const char* payload);
 static void handle_upd_result(lms_peer_t* p, const char* payload);
 static void upd_tick_locked(void);
 
-/* 定义在下面的"批量重启"一节 */
-static void handle_reboot_ack(lms_peer_t* p, const char* payload);
+/* 定义在下面的"批量重启 / 关机"一节 */
+static void handle_power_ack(lms_peer_t* p, const char* payload, int kind);
 static void reboot_tick_locked(void);
+/* 定义在下面的"远程唤醒"一节：下发关机/重启前用它把 MAC 补进 peer */
+static void wol_fill_macs_locked(void);
+/* 定义在"本机地址"一节：算广播地址要用它连子网前缀一起取回来 */
+static bool local_ip_prefix(char* out, int cap, unsigned* prefix);
 
 static void handle_hello(lms_peer_t* p, const char* payload) {
     char token[64] = "";
@@ -451,6 +458,9 @@ static void handle_hello(lms_peer_t* p, const char* payload) {
     /* 文件版本与架构：更新包按这两项匹配。老学生端不带，留空即视为不支持更新。 */
     lms_msg_get(payload, "build", p->build, sizeof(p->build));
     lms_msg_get(payload, "arch", p->arch, sizeof(p->arch));
+    /* 网卡 MAC：发 WoL 魔术包、以及 DHCP 换 IP 后认回同一台机器。
+       老学生端没有这个字段，留空——那种机器的 MAC 只能靠 ARP 表补。 */
+    lms_msg_get(payload, "mac", p->mac, sizeof(p->mac));
     /* 进程启动时刻 + 本次开机时刻（unix 秒）。老学生端不带，按 0 处理——
        没有它就没法区分"整机重启"和"只是断线重连/客户端被拉回"。 */
     p->boot = lms_msg_get_int(payload, "boot", 0);
@@ -498,6 +508,7 @@ static void handle_hello(lms_peer_t* p, const char* payload) {
         strncpy(p->upd_reason, o->upd_reason, sizeof(p->upd_reason) - 1);
         /* 重启状态同理：旧连接上"已下发/已回执"没等到判定的，要接到新连接上 */
         p->reboot_state = o->reboot_state;
+        p->power_kind = o->power_kind;
         p->reboot_boot = o->reboot_boot;
         p->reboot_sysboot = o->reboot_sysboot;
         p->reboot_at = o->reboot_at;
@@ -520,9 +531,49 @@ static void handle_hello(lms_peer_t* p, const char* payload) {
         t.ver++;
     }
 
+    /* 同一台机器换了 IP（DHCP 重租）或刚从关机状态回来：
+       旧槽位是离线的，上面那条"同 IP 同机器名"接不到它，只能靠 MAC 认人。
+       把重启/唤醒/更新/签到记录搬过来再回收槽位，否则唤醒回来的机器会被
+       当成一台全新机器，状态列永远停在"唤醒后没上线"，名单也对不上。 */
+    if (p->mac[0]) {
+        for (int i = 0; i < LMS_MAX_PEERS; i++) {
+            lms_peer_t* o = &t.peers[i];
+            if (o == p || !o->used || o->online) continue;
+            if (!o->mac[0] || strcmp(o->mac, p->mac) != 0) continue;
+            if (strcmp(o->ip, p->ip) == 0) continue;   /* 同 IP 已在上面接走 */
+
+            if (o->checkin != LMS_CK_NONE && p->checkin == LMS_CK_NONE) {
+                p->checkin = o->checkin;
+                p->checkin_wall = o->checkin_wall;
+                p->checkin_sent = o->checkin_sent;
+            }
+            p->upd_state = o->upd_state;
+            p->upd_pct = o->upd_pct;
+            p->upd_id = o->upd_id;
+            p->upd_sent_at = o->upd_sent_at;
+            strncpy(p->upd_target, o->upd_target, sizeof(p->upd_target) - 1);
+            strncpy(p->upd_info, o->upd_info, sizeof(p->upd_info) - 1);
+            strncpy(p->upd_reason, o->upd_reason, sizeof(p->upd_reason) - 1);
+            p->reboot_state = o->reboot_state;
+            p->power_kind = o->power_kind;
+            p->reboot_boot = o->reboot_boot;
+            p->reboot_sysboot = o->reboot_sysboot;
+            p->reboot_at = o->reboot_at;
+            strncpy(p->reboot_info, o->reboot_info, sizeof(p->reboot_info) - 1);
+
+            /* 接线：新连接的 IP 变了，设备表/名单都按 IP 存的，通知 UI 换行 */
+            LOG_INFO("lms-teacher: adopted %s by mac %s (was %s)",
+                     p->ip, p->mac, o->ip);
+            o->used = false;
+            t.ver++;
+        }
+    }
+
     /* 整机重启判据：进程启动时刻和本次开机时刻都要变。
-       只变一个（客户端崩溃被拉回、系统时钟被校）都不算重启成功。 */
-    if (p->reboot_state == LMS_RB_SENT || p->reboot_state == LMS_RB_ACKED) {
+       只变一个（客户端崩溃被拉回、系统时钟被校）都不算重启成功。
+       关机不适用：机器已经关掉，不会带着新 boot 回来。 */
+    if (p->power_kind == LMS_PWR_REBOOT &&
+        (p->reboot_state == LMS_RB_SENT || p->reboot_state == LMS_RB_ACKED)) {
         bool proc_changed = (p->reboot_boot > 0 && p->boot > 0 &&
                              p->boot != p->reboot_boot);
         bool os_changed = true;
@@ -544,6 +595,23 @@ static void handle_hello(lms_peer_t* p, const char* payload) {
                      p->ip, p->reboot_boot, p->boot, p->reboot_sysboot, p->sysboot);
             t.ver++;
         }
+    }
+
+    /* 唤醒判据：魔术包没有回执，机器能自己连上来就是成功。
+       这里不用比 boot——目标本来就在关机状态，能发 HELLO 说明已经开过机了。 */
+    if (p->power_kind == LMS_PWR_WOL && p->reboot_state == LMS_RB_SENT) {
+        SYSTEMTIME lt;
+        GetLocalTime(&lt);
+        char info[96];
+        _snprintf(info, sizeof(info), "已唤醒 %02d:%02d:%02d",
+                  (int)lt.wHour, (int)lt.wMinute, (int)lt.wSecond);
+        info[sizeof(info) - 1] = '\0';
+
+        p->reboot_state = LMS_RB_DONE;
+        p->reboot_at = GetTickCount();
+        util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), info);
+        LOG_INFO("wol: %s is back", p->ip);
+        t.ver++;
     }
 
     const lms_roster_row_t* row = peer_match_locked(p);
@@ -973,7 +1041,8 @@ static void dispatch(lms_peer_t* p, const char* payload) {
     if (strcmp(type, LMS_T_GUARD_ACK) == 0) { handle_cfg_ack(p, payload, true); return; }
     if (strcmp(type, LMS_T_UPD_ACK) == 0)    { handle_upd_ack(p, payload); return; }
     if (strcmp(type, LMS_T_UPD_RESULT) == 0) { handle_upd_result(p, payload); return; }
-    if (strcmp(type, LMS_T_REBOOT_OS_ACK) == 0) { handle_reboot_ack(p, payload); return; }
+    if (strcmp(type, LMS_T_REBOOT_OS_ACK) == 0) { handle_power_ack(p, payload, LMS_PWR_REBOOT); return; }
+    if (strcmp(type, LMS_T_SHUTDOWN_OS_ACK) == 0) { handle_power_ack(p, payload, LMS_PWR_SHUTDOWN); return; }
     if (strcmp(type, LMS_T_CHECKIN_REQ) == 0) { handle_checkin_req(p, payload); return; }
     if (strcmp(type, LMS_T_EVT) == 0) {
         char kind[32] = "", text[256] = "";
@@ -1028,6 +1097,7 @@ static lms_peer_t* peer_alloc(const char* ip, SOCKET s) {
     unsigned oldMsgId = p->msg_id;
     int oldCfg = p->cfg_state, oldGuard = p->guard_state;
     int oldReboot = p->reboot_state, oldRebootBoot = p->reboot_boot;
+    int oldPowerKind = p->power_kind;
     int oldRebootSys = p->reboot_sysboot;
     DWORD oldRebootAt = p->reboot_at;
     char oldRebootInfo[96];
@@ -1066,6 +1136,7 @@ static lms_peer_t* peer_alloc(const char* ip, SOCKET s) {
     /* 重启状态必须跟着人走：学生退线重连正好是判"重启完成"的时机，
        状态被 memset 掉就永远判不出来。 */
     p->reboot_state = sameIp ? oldReboot : LMS_RB_IDLE;
+    p->power_kind = sameIp ? oldPowerKind : LMS_PWR_REBOOT;
     p->reboot_boot = sameIp ? oldRebootBoot : 0;
     p->reboot_sysboot = sameIp ? oldRebootSys : 0;
     p->reboot_at = sameIp ? oldRebootAt : 0;
@@ -1495,7 +1566,9 @@ int lms_teacher_snapshot(lms_peer_info_t* out, int cap) {
         o->upd_pct = p->upd_pct;
         strncpy(o->upd_info, p->upd_info, sizeof(o->upd_info) - 1);
         o->reboot_state = p->reboot_state;
+        o->power_kind = p->power_kind;
         strncpy(o->reboot_info, p->reboot_info, sizeof(o->reboot_info) - 1);
+        strncpy(o->mac, p->mac, sizeof(o->mac) - 1);
     }
     LeaveCriticalSection(&t.cs);
     return n;
@@ -2417,7 +2490,7 @@ void lms_teacher_update_stats(int* total, int* ready, int* done,
     if (skipped) *skipped = e;
 }
 
-/* ---- 批量重启 ---- */
+/* ---- 批量重启 / 关机 ---- */
 
 /* 回执超时 30 秒：正常情况学生端收到就回，留足余量是照顾卡在忙等待的机器。
    回来超时 5 分钟：整机重启要关机、POST、进系统、拉起托盘，机房老机器
@@ -2428,6 +2501,10 @@ void lms_teacher_update_stats(int* total, int* ready, int* done,
    免得一周后界面上还挂着"已重启"，分不清是哪一次。 */
 #define REBOOT_KEEP_MS          300000
 
+/* 唤醒窗口 3 分钟：没有回执可等，只能等机器自己发 HELLO。
+   开机要过 POST、进系统、拉起托盘（机房老机器慢），给短了全是误判失败。 */
+#define WOL_BACK_TIMEOUT_MS     180000
+
 /* 错峰：按 IP 尾数散 0~5 秒。几十台同时退线重连会把教师端的单线程 accept
    打满；把延迟放在学生端执行，比在教师端做分批状态机简单得多。 */
 static int reboot_delay_for(const char* ip) {
@@ -2437,7 +2514,7 @@ static int reboot_delay_for(const char* ip) {
     return last % 6;
 }
 
-static void handle_reboot_ack(lms_peer_t* p, const char* payload) {
+static void handle_power_ack(lms_peer_t* p, const char* payload, int kind) {
     int ok = lms_msg_get_int(payload, "ok", 0);
     char reason[64] = "";
     lms_msg_get(payload, "reason", reason, sizeof(reason));
@@ -2445,19 +2522,28 @@ static void handle_reboot_ack(lms_peer_t* p, const char* payload) {
     EnterCriticalSection(&t.cs);
     if (p->reboot_state == LMS_RB_SENT || p->reboot_state == LMS_RB_ACKED) {
         if (ok) {
-            p->reboot_state = LMS_RB_ACKED;
             p->reboot_at = GetTickCount();
-            util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), "正在重启");
+            if (kind == LMS_PWR_SHUTDOWN) {
+                /* 关机的终点就是这台机器不在了：学生说"收到并已执行"即完成，
+                   不能再等它回来——它本来就不会回来。 */
+                p->reboot_state = LMS_RB_DONE;
+                util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), "已关机");
+            } else {
+                p->reboot_state = LMS_RB_ACKED;
+                util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), "正在重启");
+            }
         } else {
             p->reboot_state = LMS_RB_FAILED;
             p->reboot_at = GetTickCount();
             util_utf8_copy(p->reboot_info, sizeof(p->reboot_info),
-                           reason[0] ? reason : "学生端拒绝");
+                           reason[0] ? reason : (kind == LMS_PWR_SHUTDOWN
+                                                 ? "学生端拒绝关机" : "学生端拒绝"));
         }
         t.ver++;
     }
     LeaveCriticalSection(&t.cs);
-    LOG_INFO("reboot: %s ack ok=%d %s", p->ip, ok, reason);
+    LOG_INFO("%s: %s ack ok=%d %s", kind == LMS_PWR_SHUTDOWN ? "shutdown" : "reboot",
+             p->ip, ok, reason);
 }
 
 static void reboot_tick_locked(void) {
@@ -2471,6 +2557,7 @@ static void reboot_tick_locked(void) {
             p->reboot_state == LMS_RB_SKIPPED) {
             if (p->reboot_at && now - p->reboot_at > REBOOT_KEEP_MS) {
                 p->reboot_state = LMS_RB_IDLE;
+                p->power_kind = LMS_PWR_REBOOT;
                 p->reboot_info[0] = '\0';
                 t.ver++;
             }
@@ -2479,26 +2566,46 @@ static void reboot_tick_locked(void) {
 
         if (p->reboot_state != LMS_RB_SENT && p->reboot_state != LMS_RB_ACKED) continue;
 
-        DWORD lim = (p->reboot_state == LMS_RB_SENT)
-                    ? REBOOT_ACK_TIMEOUT_MS : REBOOT_BACK_TIMEOUT_MS;
+        /* 唤醒没有 ACK，等的是"机器自己连上来"，窗口比回执长得多 */
+        DWORD lim;
+        if (p->power_kind == LMS_PWR_WOL)
+            lim = WOL_BACK_TIMEOUT_MS;
+        else
+            lim = (p->reboot_state == LMS_RB_SENT)
+                  ? REBOOT_ACK_TIMEOUT_MS : REBOOT_BACK_TIMEOUT_MS;
         if (now - p->reboot_at <= lim) continue;
 
-        const char* why = (p->reboot_state == LMS_RB_SENT) ? "没收到确认"
-                                                           : "重启后没回来";
+        const char* why;
+        if (p->power_kind == LMS_PWR_WOL)
+            why = "唤醒后没上线";
+        else
+            why = (p->reboot_state == LMS_RB_SENT) ? "没收到确认" : "重启后没回来";
         p->reboot_state = LMS_RB_FAILED;
         util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), why);
         t.ver++;
-        LOG_WARN("reboot: %s timeout (%s)", p->ip, why);
+        LOG_WARN("%s: %s timeout (%s)",
+                 p->power_kind == LMS_PWR_WOL ? "wol" : "reboot", p->ip, why);
     }
 }
 
-int lms_teacher_reboot(const char** ips, int n, bool all) {
+/* 重启和关机只差三处：能力位、报文类型、ack 成功之后怎么判定（见
+   handle_power_ack）。"清上一批结果 / 判在线 / 计台数"这些都一样，
+   所以共用一份实现，免得两条线日后各改各的、行为慢慢漂开。 */
+static int power_send(const char** ips, int n, bool all, int kind) {
     if (!t.th) return 0;
+
+    const bool sd = (kind == LMS_PWR_SHUTDOWN);
+    const char* cap  = sd ? LMS_CAP_SHUTDOWN_OS : LMS_CAP_REBOOT_OS;
+    const char* type = sd ? LMS_T_SHUTDOWN_OS   : LMS_T_REBOOT_OS;
 
     EnterCriticalSection(&t.cs);
 
-    /* 签到进行中整体拒绝：重启会打断学生正在用的机器，签到也就废了 */
+    /* 签到进行中整体拒绝：重启/关机都会打断学生正在用的机器，签到也就废了 */
     if (t.attend_active) { LeaveCriticalSection(&t.cs); return -2; }
+
+    /* 关机/重启前把 MAC 补进 peer：这两下之后机器就离线了，
+       想再唤醒只能靠现在抓住的 ARP 缓存。老客户端不上报 mac，这一步是唯一窗口。 */
+    wol_fill_macs_locked();
 
     /* 新一批动作开始前把上一批的"已完成/失败/跳过"清掉。
        不清的话，这次没被选中的机器会一直挂着上次的"已重启"，
@@ -2508,6 +2615,7 @@ int lms_teacher_reboot(const char** ips, int n, bool all) {
         if (!p->used) continue;
         if (p->reboot_state == LMS_RB_SENT || p->reboot_state == LMS_RB_ACKED) continue;
         p->reboot_state = LMS_RB_IDLE;
+        p->power_kind = LMS_PWR_REBOOT;
         p->reboot_info[0] = '\0';
     }
 
@@ -2523,17 +2631,18 @@ int lms_teacher_reboot(const char** ips, int n, bool all) {
 
         if (!p->online) {
             p->reboot_state = LMS_RB_SKIPPED;
+            p->power_kind = kind;
             p->reboot_at = GetTickCount();
             util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), "离线未执行");
             t.ver++;
             continue;
         }
 
-        /* 没有 rebootos 能力位：静默跳过，不算失败、不弹提示。
-           1.0.7 及以前的客户端只会"重启自己"，不能拿来执行整机重启，
-           必须先走一遍批量更新升到 1.0.8。 */
-        if (!strstr(p->caps, LMS_CAP_REBOOT_OS)) {
+        /* 缺对应能力位：静默跳过，不算失败、不弹提示。
+           老客户端只会"重启自己"或干脆不认识关机，必须先批量更新升一轮。 */
+        if (!strstr(p->caps, cap)) {
             p->reboot_state = LMS_RB_SKIPPED;
+            p->power_kind = kind;
             p->reboot_at = GetTickCount();
             util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), "客户端过旧");
             t.ver++;
@@ -2541,12 +2650,13 @@ int lms_teacher_reboot(const char** ips, int n, bool all) {
         }
 
         lms_msg_t m;
-        lms_msg_init(&m, LMS_T_REBOOT_OS);
+        lms_msg_init(&m, type);
         lms_msg_add_int(&m, "delay", reboot_delay_for(p->ip));
         peer_enqueue(p, m.b.p, m.b.len);
         lms_msg_free(&m);
 
         p->reboot_state = LMS_RB_SENT;
+        p->power_kind = kind;
         p->reboot_boot = p->boot;
         p->reboot_sysboot = p->sysboot;
         p->reboot_at = GetTickCount();
@@ -2557,17 +2667,26 @@ int lms_teacher_reboot(const char** ips, int n, bool all) {
     t.ver++;
     LeaveCriticalSection(&t.cs);
 
-    LOG_INFO("reboot: sent to %d student(s)", cnt);
+    LOG_INFO("%s: sent to %d student(s)", sd ? "shutdown" : "reboot", cnt);
     return cnt;
 }
 
-void lms_teacher_reboot_stats(int* pending, int* done, int* failed, int* skipped) {
+int lms_teacher_reboot(const char** ips, int n, bool all) {
+    return power_send(ips, n, all, LMS_PWR_REBOOT);
+}
+
+int lms_teacher_shutdown(const char** ips, int n, bool all) {
+    return power_send(ips, n, all, LMS_PWR_SHUTDOWN);
+}
+
+/* 按 power_kind 分账：重启的机器不该出现在"已关机"里，反之亦然。 */
+static void power_stats(int kind, int* pending, int* done, int* failed, int* skipped) {
     int a = 0, b = 0, c = 0, d = 0;
 
     EnterCriticalSection(&t.cs);
     for (int i = 0; i < LMS_MAX_PEERS; i++) {
         lms_peer_t* p = &t.peers[i];
-        if (!p->used) continue;
+        if (!p->used || p->power_kind != kind) continue;
         switch (p->reboot_state) {
         case LMS_RB_SENT:
         case LMS_RB_ACKED:  a++; break;
@@ -2583,6 +2702,251 @@ void lms_teacher_reboot_stats(int* pending, int* done, int* failed, int* skipped
     if (done)    *done = b;
     if (failed)  *failed = c;
     if (skipped) *skipped = d;
+}
+
+void lms_teacher_reboot_stats(int* pending, int* done, int* failed, int* skipped) {
+    power_stats(LMS_PWR_REBOOT, pending, done, failed, skipped);
+}
+
+void lms_teacher_shutdown_stats(int* pending, int* done, int* failed, int* skipped) {
+    power_stats(LMS_PWR_SHUTDOWN, pending, done, failed, skipped);
+}
+
+/* ---- 远程唤醒（Wake-on-LAN） ----
+   和重启/关机不是一个模型：那两个是"发指令 → 学生端执行 → 回执"，
+   唤醒是教师端直接往广播域里扔魔术包，学生端**此时是关着的**，根本没有对端。
+   所以这里没有新报文类型，也没有 ACK；判成功只能等它自己连上来。 */
+
+/* 6 字节 MAC 文本 → 102 字节魔术包（6×FF + 16 次重复）。
+   兼容 "AA-BB-CC-DD-EE-FF" / 冒号 / 无分隔符三种写法。返回包长，失败 0。 */
+static int wol_packet(const char* mac, unsigned char* pkt, int cap) {
+    if (!mac || !mac[0] || cap < 102) return 0;
+
+    unsigned v[6] = { 0, 0, 0, 0, 0, 0 };
+    if (sscanf(mac, "%x-%x-%x-%x-%x-%x",
+               &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) {
+        char hex[16] = "";
+        int j = 0;
+        for (int i = 0; mac[i] && j < 12; i++) {
+            char c = mac[i];
+            if (c == '-' || c == ':' || c == ' ' || c == '.') continue;
+            hex[j++] = c;
+        }
+        hex[j] = '\0';
+        if (j != 12) return 0;
+        for (int i = 0; i < 6; i++) {
+            unsigned x = 0;
+            if (sscanf(hex + i * 2, "%2x", &x) != 1) return 0;
+            v[i] = x;
+        }
+    }
+    for (int i = 0; i < 6; i++) if (v[i] > 0xFF) return 0;
+
+    memset(pkt, 0xFF, 6);
+    for (int i = 0; i < 16; i++)
+        for (int k = 0; k < 6; k++)
+            pkt[6 + i * 6 + k] = (unsigned char)v[k];
+    return 102;
+}
+
+/* 广播地址：按主网卡前缀算定向广播（192.168.1.255）。
+   拿不到前缀就退回受限广播 255.255.255.255——两者都只在本地广播域有效，
+   跨 VLAN 必须靠交换机或中继，代码这边无解。 */
+static void wol_broadcast_addr(char* out, int cap) {
+    strncpy(out, "255.255.255.255", cap - 1);
+    out[cap - 1] = '\0';
+
+    char ip[46] = "";
+    unsigned prefix = 0;
+    if (!local_ip_prefix(ip, sizeof(ip), &prefix)) return;
+    if (prefix == 0 || prefix > 30) return;   /* /31 /32 没有广播地址 */
+
+    unsigned a[4] = { 0, 0, 0, 0 };
+    if (sscanf(ip, "%u.%u.%u.%u", &a[0], &a[1], &a[2], &a[3]) != 4) return;
+    unsigned hip = (a[0] << 24) | (a[1] << 16) | (a[2] << 8) | a[3];
+    unsigned mask = 0xFFFFFFFFu << (32 - prefix);
+    unsigned bcast = hip | ~mask;
+    _snprintf(out, cap, "%u.%u.%u.%u",
+              (bcast >> 24) & 0xFF, (bcast >> 16) & 0xFF,
+              (bcast >> 8) & 0xFF, bcast & 0xFF);
+    out[cap - 1] = '\0';
+}
+
+/* 发一台的魔术包：9 和 7 两个端口各发 3 遍。UDP 不保证送达，
+   多打几遍是最便宜的重传，反正包只有 102 字节。返回成功发出的次数。 */
+static int wol_send_mac(const char* mac, const char* bcast) {
+    unsigned char pkt[102];
+    if (wol_packet(mac, pkt, sizeof(pkt)) <= 0) return 0;
+
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return 0;
+    int on = 1;
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, (char*)&on, sizeof(on));
+
+    static const unsigned short ports[2] = { 9, 7 };
+    struct sockaddr_in to;
+    int sent = 0;
+    for (int p = 0; p < 2; p++) {
+        ZeroMemory(&to, sizeof(to));
+        to.sin_family = AF_INET;
+        to.sin_port = htons(ports[p]);
+        to.sin_addr.s_addr = inet_addr(bcast);
+        for (int k = 0; k < 3; k++)
+            if (sendto(s, (const char*)pkt, 102, 0,
+                       (SOCKADDR*)&to, sizeof(to)) == 102)
+                sent++;
+    }
+    closesocket(s);
+    return sent;
+}
+
+/* 从邻居表里查某个 IP 的 MAC。用老接口 GetIpNetTable（NT4 起就有），
+   不用 GetIpNetTable2——后者在 WINVER=0x0601 的头文件条件下不保证可见。 */
+static bool mac_from_table(const MIB_IPNETTABLE* tbl, const char* ip,
+                           char* out, int cap) {
+    if (!tbl || !ip || !ip[0] || cap <= 0) return false;
+    out[0] = '\0';
+
+    DWORD want = inet_addr(ip);
+    for (DWORD i = 0; i < tbl->dwNumEntries; i++) {
+        const MIB_IPNETROW* r = &tbl->table[i];
+        if (r->dwAddr != want) continue;
+        if (r->dwPhysAddrLen != 6) return false;   /* 环回/隧道之类的空表项 */
+        _snprintf(out, cap, "%02X-%02X-%02X-%02X-%02X-%02X",
+                  r->bPhysAddr[0], r->bPhysAddr[1], r->bPhysAddr[2],
+                  r->bPhysAddr[3], r->bPhysAddr[4], r->bPhysAddr[5]);
+        out[cap - 1] = '\0';
+        return true;
+    }
+    return false;
+}
+
+/* 拉一次全表。调用方负责 free。 */
+static MIB_IPNETTABLE* wol_fetch_neighbors(void) {
+    DWORD size = 0;
+    if (GetIpNetTable(NULL, &size, FALSE) != ERROR_INSUFFICIENT_BUFFER || size == 0)
+        return NULL;
+    MIB_IPNETTABLE* tbl = (MIB_IPNETTABLE*)malloc(size);
+    if (!tbl) return NULL;
+    if (GetIpNetTable(tbl, &size, FALSE) != NO_ERROR) { free(tbl); return NULL; }
+    return tbl;
+}
+
+/* 调用方必须持 t.cs。一次枚举表、补所有缺 MAC 的 peer，别每台查一次。
+   老客户端不上报 mac；刚关机的机器也只能趁 ARP 缓存没过期时抓——
+   表项十几分钟就没了，之后只能等它下次上线再记。 */
+static void wol_fill_macs_locked(void) {
+    MIB_IPNETTABLE* tbl = wol_fetch_neighbors();
+
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* p = &t.peers[i];
+        if (!p->used || p->mac[0]) continue;
+
+        char mac[LMS_MAC_STR_LEN] = "";
+        if (tbl) mac_from_table(tbl, p->ip, mac, sizeof(mac));
+        if (!mac[0]) continue;
+
+        strncpy(p->mac, mac, sizeof(p->mac) - 1);
+        p->mac[sizeof(p->mac) - 1] = '\0';
+        LOG_INFO("wol: learned %s mac %s from neighbor cache", p->ip, p->mac);
+    }
+    if (tbl) free(tbl);
+}
+
+void lms_teacher_capture_macs(void) {
+    if (!t.th) return;
+    EnterCriticalSection(&t.cs);
+    wol_fill_macs_locked();
+    LeaveCriticalSection(&t.cs);
+}
+
+/* 批量唤醒。目标和 MAC 都由调用方给（设备表里存着，教师端重启后也在），
+   这样"昨天关的机、今天一开程序就想叫醒"也能成立——不依赖本进程见过它。
+   ips/macs 一一对应，mac 为空时会再尝试从邻居表补。
+   在线的机器直接跳过（正在跑，唤醒没意义）；签到不做拦截（机器本来就关着）。
+   返回实际发出广播的台数。 */
+int lms_teacher_wol(const char* const* ips, const char* const* macs, int n) {
+    if (!t.th || n <= 0) return 0;
+
+    EnterCriticalSection(&t.cs);
+
+    /* 上一批的结果该清了，但还在等上线的（SENT/唤醒）保留：
+       刚发的唤醒不能被这一次自己清成"—"。 */
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* p = &t.peers[i];
+        if (!p->used) continue;
+        if (p->reboot_state == LMS_RB_SENT) continue;
+        p->reboot_state = LMS_RB_IDLE;
+        p->power_kind = LMS_PWR_REBOOT;
+        p->reboot_info[0] = '\0';
+    }
+
+    wol_fill_macs_locked();
+
+    char bcast[46];
+    wol_broadcast_addr(bcast, sizeof(bcast));
+
+    int cnt = 0;
+    for (int i = 0; i < n; i++) {
+        const char* ip = ips ? ips[i] : NULL;
+        const char* mac = macs ? macs[i] : NULL;
+        if (!ip || !ip[0]) continue;
+
+        /* 找这台机器在本次运行里的槽位（可能没有：教师端重启过、它还没上线） */
+        lms_peer_t* p = NULL;
+        for (int k = 0; k < LMS_MAX_PEERS; k++) {
+            if (t.peers[k].used && strcmp(t.peers[k].ip, ip) == 0) { p = &t.peers[k]; break; }
+        }
+
+        if (p && p->online) continue;                 /* 正在跑，别打扰 */
+
+        char m[LMS_MAC_STR_LEN] = "";
+        if (mac && mac[0]) util_utf8_copy(m, sizeof(m), mac);
+        else if (p && p->mac[0]) util_utf8_copy(m, sizeof(m), p->mac);
+
+        if (!m[0]) {
+            if (p) {
+                p->reboot_state = LMS_RB_SKIPPED;
+                p->power_kind = LMS_PWR_WOL;
+                p->reboot_at = GetTickCount();
+                util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), "缺 MAC");
+                t.ver++;
+            }
+            LOG_WARN("wol: %s has no mac, skipped", ip);
+            continue;
+        }
+
+        int sent = wol_send_mac(m, bcast);
+        if (sent <= 0) {
+            if (p) {
+                p->reboot_state = LMS_RB_FAILED;
+                p->power_kind = LMS_PWR_WOL;
+                p->reboot_at = GetTickCount();
+                util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), "广播发送失败");
+                t.ver++;
+            }
+            continue;
+        }
+
+        if (p) {
+            p->reboot_state = LMS_RB_SENT;
+            p->power_kind = LMS_PWR_WOL;
+            p->reboot_at = GetTickCount();
+            util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), "已发唤醒");
+            if (!p->mac[0]) util_utf8_copy(p->mac, sizeof(p->mac), m);
+            t.ver++;
+        }
+        cnt++;
+    }
+
+    LeaveCriticalSection(&t.cs);
+
+    LOG_INFO("wol: magic packets sent to %d of %d host(s) via %s", cnt, n, bcast);
+    return cnt;
+}
+
+void lms_teacher_wol_stats(int* pending, int* done, int* failed, int* skipped) {
+    power_stats(LMS_PWR_WOL, pending, done, failed, skipped);
 }
 
 /* ---- 名单 ---- */
@@ -3296,23 +3660,25 @@ static bool adapter_is_virtual(IP_ADAPTER_ADDRESSES* aa) {
     return false;
 }
 
-int lms_teacher_local_ip(char* out, int cap) {
+/* 取本机对外 IPv4，顺带带回这块网卡的子网前缀长度（算广播地址用）。 */
+static bool local_ip_prefix(char* out, int cap, unsigned* prefix) {
     out[0] = '\0';
+    if (prefix) *prefix = 0;
     ULONG size = 16 * 1024;
     IP_ADAPTER_ADDRESSES* buf = NULL;
     for (int tries = 0; tries < 3; tries++) {
         buf = (IP_ADAPTER_ADDRESSES*)malloc(size);
-        if (!buf) return 0;
+        if (!buf) return false;
         ULONG rc = GetAdaptersAddresses(AF_INET,
             GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
             NULL, buf, &size);
         if (rc == ERROR_SUCCESS) break;
         free(buf);
         buf = NULL;
-        if (rc != ERROR_BUFFER_OVERFLOW) return 0;
+        if (rc != ERROR_BUFFER_OVERFLOW) return false;
         size += 16 * 1024;
     }
-    if (!buf) return 0;
+    if (!buf) return false;
 
     /* 有线 > 无线 > 其它；虚拟网卡一律不选 */
     int bestRank = 99;
@@ -3331,10 +3697,15 @@ int lms_teacher_local_ip(char* out, int cap) {
             if (b[0] == 169 && b[1] == 254) continue;
             _snprintf(out, cap, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
             out[cap - 1] = '\0';
+            if (prefix) *prefix = ua->OnLinkPrefixLength;
             bestRank = rank;
             break;
         }
     }
     free(buf);
     return out[0] != '\0';
+}
+
+int lms_teacher_local_ip(char* out, int cap) {
+    return local_ip_prefix(out, cap, NULL) ? 1 : 0;
 }

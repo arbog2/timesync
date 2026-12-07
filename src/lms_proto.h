@@ -26,6 +26,9 @@
 /* 教师端要求重启学生端：同样由 UI 线程执行（spawn 新实例后退出），
    网络线程不能直接 DestroyWindow。wParam 是错峰秒数。 */
 #define WM_LMS_REBOOT        (WM_APP + 113)
+/* 教师端要求关学生机：与 WM_LMS_REBOOT 同一条路径，只是最终调关机而不是重启。
+   wParam 同样是错峰秒数。 */
+#define WM_LMS_SHUTDOWN      (WM_APP + 114)
 
 /* 学生端 → 教师端 */
 #define LMS_T_HELLO          "HELLO"
@@ -69,6 +72,14 @@
 #define LMS_T_REBOOT_OS      "REBOOT_OS"
 #define LMS_T_REBOOT_OS_ACK  "REBOOT_OS_ACK"
 
+/* 批量关机（整机断电停机，不是注销/休眠）。
+   与 REBOOT_OS 同一套语义：先回 SHUTDOWN_OS_ACK，再按 delay 错峰关机；
+   签到进行中学生端拒绝执行，回 ok=0。
+   单独一个类型而不是给 REBOOT_OS 加参数：老客户端会忽略不认识的参数，
+   把"关机"照样执行成"重启"，那是比不执行更糟的结果。 */
+#define LMS_T_SHUTDOWN_OS      "SHUTDOWN_OS"
+#define LMS_T_SHUTDOWN_OS_ACK  "SHUTDOWN_OS_ACK"
+
 /* ---- 批量更新 ----
    传输走同一条控制连接，不新开端口：链路上已经有 token 鉴权和在线状态，
    复用比再写一套 HTTP 服务省事。整包不能一次推——peer 的发送队列超过
@@ -105,6 +116,20 @@
 #define LMS_RB_FAILED        4   /* 没回执 / 没回来 / 学生端拒绝 */
 #define LMS_RB_SKIPPED       5   /* 没有 rebootos 能力位（<1.0.8），静默跳过 */
 
+/* 关机复用上面这套状态码，靠 peer.power_kind 区分重启/关机：
+   关机后机器本来就停在关机状态、不会自己回来，所以 ack 成功即算完成
+   （LMS_RB_DONE），不等"重连且 boot 变了"——那个判据对关机永远不成立。 */
+#define LMS_PWR_REBOOT       0   /* 关的是重启这条路 */
+#define LMS_PWR_SHUTDOWN     1   /* 关的是关机这条路 */
+/* 唤醒走同一套状态机，但它没有学生端回执：魔术包发出去就结束，
+   只能等机器自己连上来判成功。SENT 的含义是"已发广播"，不是"等 ACK"。 */
+#define LMS_PWR_WOL          2   /* 唤醒（Wake-on-LAN） */
+
+/* HELLO 里学生端上报网卡 MAC（"AA-BB-CC-DD-EE-FF"，15 字节）。
+   刻意不加能力位：字段存在就等于支持，省掉两处同步；老教师端忽略未知字段。
+   教师端拿它做两件事——发魔术包、以及 DHCP 换 IP 后仍认得回同一台机器。 */
+#define LMS_MAC_STR_LEN      18
+
 /* 签到状态（教师端 peer.checkin 与学生端导出共用） */
 #define LMS_CK_NONE          0   /* 未签到 */
 #define LMS_CK_DONE          1   /* 已签到 */
@@ -131,6 +156,7 @@
 #define LMS_CAP_RECALL       "msgrecall"
 #define LMS_CAP_UPDATE       "update"
 #define LMS_CAP_REBOOT_OS    "rebootos"   /* 能执行整机重启（1.0.8 起） */
+#define LMS_CAP_SHUTDOWN_OS  "shutdownos" /* 能执行整机关机（1.1.0 起） */
 #define LMS_CAP_RICHMSG      "richmsg"    /* 能收 MSG_RICH_*（富文本+图片） */
 
 /* 富文本消息的规格上限。超过在教师端发送前就拦下，不发出去。
