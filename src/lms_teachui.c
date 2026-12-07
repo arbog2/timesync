@@ -4981,7 +4981,18 @@ static void dev_delete(bool all) {
     }
 }
 
-/* 批量管理列表右键：下发 / 生效 / 重启 / 关机 / 唤醒 / 删除，动作都作用在当前选中上 */
+/* 右键「全选」：列表就是设备表的镜像，不做班级过滤，全选等于全部设备。
+   选完立刻同步「执行方式 / 按钮可用」提示，别等下一次 tick。 */
+static void upd_select_all(void) {
+    if (!s_updList) return;
+    if (ListView_GetItemCount(s_updList) <= 0) return;
+
+    ListView_SetItemState(s_updList, -1, LVIS_SELECTED, LVIS_SELECTED);
+    upd_scope_sync();
+    UpdateWindow(s_updList);
+}
+
+/* 批量管理列表右键：全选 / 下发 / 生效 / 重启 / 关机 / 唤醒 / 删除，动作都作用在当前选中上 */
 static void upd_menu(void) {
     if (!s_updList) return;
 
@@ -5004,17 +5015,20 @@ static void upd_menu(void) {
 
     UINT dis = ListView_GetSelectedCount(s_updList) ? 0 : MF_GRAYED;
     UINT disReboot = (dis == 0 && !lms_teacher_attend_active()) ? 0 : MF_GRAYED;
+    UINT disAll = ListView_GetItemCount(s_updList) ? 0 : MF_GRAYED;
 
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    AppendMenuW(menu, MF_STRING | dis, 1, L"下发更新到选中");
-    AppendMenuW(menu, MF_STRING | dis, 2, L"生效");
-    AppendMenuW(menu, MF_STRING | disReboot, 3, L"重启电脑");
-    AppendMenuW(menu, MF_STRING | disReboot, 4, L"关机");
-    /* 唤醒不受签到限制：机器本来就是关着的，跟签到互不影响 */
-    AppendMenuW(menu, MF_STRING | dis, 5, L"唤醒");
+    AppendMenuW(menu, MF_STRING | disAll, 1, L"全选");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING | dis, 6, L"从列表删除");
+    AppendMenuW(menu, MF_STRING | dis, 2, L"下发更新到选中");
+    AppendMenuW(menu, MF_STRING | dis, 3, L"生效");
+    AppendMenuW(menu, MF_STRING | disReboot, 4, L"重启电脑");
+    AppendMenuW(menu, MF_STRING | disReboot, 5, L"关机");
+    /* 唤醒不受签到限制：机器本来就是关着的，跟签到互不影响 */
+    AppendMenuW(menu, MF_STRING | dis, 6, L"唤醒");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING | dis, 7, L"从列表删除");
 
     SetForegroundWindow(s_hwnd);
     int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -5022,12 +5036,13 @@ static void upd_menu(void) {
     DestroyMenu(menu);
 
     switch (cmd) {
-    case 1: upd_start(false); break;
-    case 2: upd_apply(false); break;
-    case 3: upd_reboot(false); break;
-    case 4: upd_shutdown(false); break;
-    case 5: wol_send(false); break;
-    case 6: dev_delete(false); break;
+    case 1: upd_select_all(); break;
+    case 2: upd_start(false); break;
+    case 3: upd_apply(false); break;
+    case 4: upd_reboot(false); break;
+    case 5: upd_shutdown(false); break;
+    case 6: wol_send(false); break;
+    case 7: dev_delete(false); break;
     default: break;
     }
 }

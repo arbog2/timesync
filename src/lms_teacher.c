@@ -2832,23 +2832,29 @@ static MIB_IPNETTABLE* wol_fetch_neighbors(void) {
     return tbl;
 }
 
-/* 调用方必须持 t.cs。一次枚举表、补所有缺 MAC 的 peer，别每台查一次。
-   老客户端不上报 mac；刚关机的机器也只能趁 ARP 缓存没过期时抓——
-   表项十几分钟就没了，之后只能等它下次上线再记。 */
+/* 调用方必须持 t.cs。一次枚举表、把每台 peer 的 MAC 对齐到邻居表。
+   老客户端不上报 mac，只能靠这里补；刚关机的机器也只能趁 ARP 缓存没过期时抓。
+   注意这里**不是**"缺了才补"：邻居表里的 MAC 才是这个 IP 在当前网段上的
+   真实二层地址，和 HELLO 上报的不一致时一律以它为准——多网卡机器（Hyper-V /
+   WSL / VMware 的虚拟网卡）会把虚拟网卡的 MAC 报上来，魔术包打到那个地址上
+   永远叫不醒机器，这正是"同一批机器有的能唤醒、有的不能"的典型原因。 */
 static void wol_fill_macs_locked(void) {
     MIB_IPNETTABLE* tbl = wol_fetch_neighbors();
 
     for (int i = 0; i < LMS_MAX_PEERS; i++) {
         lms_peer_t* p = &t.peers[i];
-        if (!p->used || p->mac[0]) continue;
+        if (!p->used) continue;
 
         char mac[LMS_MAC_STR_LEN] = "";
         if (tbl) mac_from_table(tbl, p->ip, mac, sizeof(mac));
-        if (!mac[0]) continue;
+        if (!mac[0]) continue;      /* 没缓存：保留 HELLO 上报的，总比没有强 */
+
+        if (p->mac[0] && strcmp(p->mac, mac) != 0)
+            LOG_WARN("wol: %s mac mismatch, hello=%s arp=%s, use arp",
+                     p->ip, p->mac, mac);
 
         strncpy(p->mac, mac, sizeof(p->mac) - 1);
         p->mac[sizeof(p->mac) - 1] = '\0';
-        LOG_INFO("wol: learned %s mac %s from neighbor cache", p->ip, p->mac);
     }
     if (tbl) free(tbl);
 }
@@ -2901,8 +2907,11 @@ int lms_teacher_wol(const char* const* ips, const char* const* macs, int n) {
         if (p && p->online) continue;                 /* 正在跑，别打扰 */
 
         char m[LMS_MAC_STR_LEN] = "";
-        if (mac && mac[0]) util_utf8_copy(m, sizeof(m), mac);
-        else if (p && p->mac[0]) util_utf8_copy(m, sizeof(m), p->mac);
+        /* 优先级：本进程刚用邻居表校正过的 peer.mac > 调用方传进来的设备表记录。
+           设备表里的 MAC 可能是上一轮从错误网卡（虚拟网卡）学来的，
+           而邻居表反映的是这个 IP 此刻真实的二层地址。 */
+        if (p && p->mac[0]) util_utf8_copy(m, sizeof(m), p->mac);
+        else if (mac && mac[0]) util_utf8_copy(m, sizeof(m), mac);
 
         if (!m[0]) {
             if (p) {
@@ -2925,8 +2934,11 @@ int lms_teacher_wol(const char* const* ips, const char* const* macs, int n) {
                 util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), "广播发送失败");
                 t.ver++;
             }
+            LOG_WARN("wol: %s mac %s sendto failed", ip, m);
             continue;
         }
+        /* 一行一台，排查时直接看这个：发出去了还是没发出去，用的哪个 MAC */
+        LOG_INFO("wol: %s mac %s sent=%d via %s", ip, m, sent, bcast);
 
         if (p) {
             p->reboot_state = LMS_RB_SENT;

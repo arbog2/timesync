@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
+#include <wctype.h>   /* towlower：网卡描述里找虚拟网卡关键字 */
 
 #include "lms_agent.h"
 #include "lms_net.h"
@@ -78,9 +79,50 @@ static void a2u(const char* in, char* out, int cap) {
     out[cap - 1] = '\0';
 }
 
-/* 取本机 IPv4 与网卡 MAC。first 是主 IP（也是上报给教师端的那个），
-   mac 取与 first 同一块网卡的物理地址——教师端要拿它发 WoL 魔术包，
-   取错网卡（比如取到虚拟网卡）发的包永远叫不醒机器。 */
+/* 虚拟网卡/隧道一律不参与选主网卡：Hyper-V、WSL、VMware 的 vEthernet 也会带
+   一个 IPv4，排在物理网卡前面是常事。选错就会把虚拟网卡的 MAC 报给教师端，
+   魔术包打过去永远叫不醒机器——同一批机器里"有的能唤醒、有的不能"多半是它。 */
+static bool adapter_is_virtual(const IP_ADAPTER_ADDRESSES* aa) {
+    static const WCHAR* kw[] = {
+        L"vmware", L"virtualbox", L"hyper-v", L"virtual", L"tap-", L"tun",
+        L"vpn", L"loopback", L"bluetooth", L"wi-fi direct", L"docker",
+        L"wsl", L"npcap", L"wan miniport", L"zerotier", L"tailscale"
+    };
+    if (aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) return true;
+    if (aa->IfType == IF_TYPE_TUNNEL) return true;
+
+    for (int i = 0; i < (int)(sizeof(kw) / sizeof(kw[0])); i++) {
+        const WCHAR* p = aa->Description;
+        size_t kl = wcslen(kw[i]);
+        for (; p && *p; p++) {
+            size_t j = 0;
+            while (j < kl && p[j] &&
+                   towlower(p[j]) == towlower(kw[i][j])) j++;
+            if (j == kl) return true;
+        }
+    }
+    return false;
+}
+
+/* 这块网卡上第一个可用的 IPv4；没有返回 false。 */
+static bool adapter_first_ip(IP_ADAPTER_ADDRESSES* aa, char* out, int cap) {
+    for (IP_ADAPTER_UNICAST_ADDRESS* ua = aa->FirstUnicastAddress; ua; ua = ua->Next) {
+        if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+        struct sockaddr_in* sin = (struct sockaddr_in*)ua->Address.lpSockaddr;
+        unsigned char* b = (unsigned char*)&sin->sin_addr.S_un.S_addr;
+        if (b[0] == 127 || b[0] == 0) continue;
+        if (b[0] == 169 && b[1] == 254) continue;
+        _snprintf(out, cap, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+        out[cap - 1] = '\0';
+        return true;
+    }
+    return false;
+}
+
+/* 取本机 IPv4 与网卡 MAC。
+   first 是主 IP（上报给教师端、名单匹配都用它），mac 必须是**同一块物理网卡**的：
+   教师端拿它发 WoL 魔术包，取到虚拟网卡就是白发。
+   选择顺序：有线（有默认网关优先）> 无线/其它（有网关优先）；虚拟网卡全部排除。 */
 static void collect_ips(char* first, int cap1, char* all, int cap2,
                         char* mac, int mac_cap) {
     first[0] = '\0';
@@ -103,6 +145,38 @@ static void collect_ips(char* first, int cap1, char* all, int cap2,
     }
     if (!buf) return;
 
+    /* 先定主网卡：rank 越小越优先；同 rank 取第一个有 IPv4 的 */
+    IP_ADAPTER_ADDRESSES* best = NULL;
+    int bestRank = 99;
+    for (IP_ADAPTER_ADDRESSES* aa = buf; aa; aa = aa->Next) {
+        if (aa->OperStatus != IfOperStatusUp) continue;
+        if (adapter_is_virtual(aa)) continue;
+
+        char ip[46];
+        if (!adapter_first_ip(aa, ip, sizeof(ip))) continue;
+
+        bool gw = (aa->FirstGatewayAddress != NULL);
+        bool eth = (aa->IfType == IF_TYPE_ETHERNET_CSMACD);
+        /* 有线永远排在无线前面：WoL 只对有线有效，哪怕无线才是默认路由出口。
+           同是有线时才看有没有默认网关。 */
+        int rank = eth ? (gw ? 0 : 1) : (gw ? 2 : 3);
+        if (rank < bestRank) { bestRank = rank; best = aa; }
+    }
+
+    if (best) {
+        adapter_first_ip(best, first, cap1);
+        if (mac_cap > 0 && best->PhysicalAddressLength == 6) {
+            _snprintf(mac, mac_cap, "%02X-%02X-%02X-%02X-%02X-%02X",
+                      best->PhysicalAddress[0], best->PhysicalAddress[1],
+                      best->PhysicalAddress[2], best->PhysicalAddress[3],
+                      best->PhysicalAddress[4], best->PhysicalAddress[5]);
+            mac[mac_cap - 1] = '\0';
+        }
+        LOG_INFO("lms: primary adapter rank %d, ip %s mac %s",
+                 bestRank, first[0] ? first : "-", mac[0] ? mac : "-");
+    }
+
+    /* 所有 IP 仍然全量上报：名单/定位会用到，和主网卡选择无关 */
     for (IP_ADAPTER_ADDRESSES* aa = buf; aa; aa = aa->Next) {
         if (aa->OperStatus != IfOperStatusUp) continue;
         for (IP_ADAPTER_UNICAST_ADDRESS* ua = aa->FirstUnicastAddress; ua; ua = ua->Next) {
@@ -115,18 +189,6 @@ static void collect_ips(char* first, int cap1, char* all, int cap2,
             char ip[46];
             _snprintf(ip, sizeof(ip), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
             ip[sizeof(ip) - 1] = '\0';
-            if (!first[0]) {
-                strncpy(first, ip, cap1 - 1);
-                first[cap1 - 1] = '\0';
-                /* 主 IP 落定，顺手记这块网卡的 MAC（6 字节，不足视为取不到） */
-                if (mac_cap > 0 && aa->PhysicalAddressLength == 6) {
-                    _snprintf(mac, mac_cap, "%02X-%02X-%02X-%02X-%02X-%02X",
-                              aa->PhysicalAddress[0], aa->PhysicalAddress[1],
-                              aa->PhysicalAddress[2], aa->PhysicalAddress[3],
-                              aa->PhysicalAddress[4], aa->PhysicalAddress[5]);
-                    mac[mac_cap - 1] = '\0';
-                }
-            }
             if (strlen(all) + 1 < (size_t)cap2) {
                 if (all[0]) strncat(all, ",", (size_t)cap2 - strlen(all) - 1);
                 strncat(all, ip, (size_t)cap2 - strlen(all) - 1);
