@@ -23,6 +23,7 @@ typedef struct {
     char      arch[8];                        /* "x64" / "x86" / "arm64" */
     long long size;
     char      sha256[65];
+    char      hmac[65];      /* 整包 HMAC-SHA256（共享密钥派生），随 UPD_BEGIN 下发，学生端验签后才装 */
 } lms_pkg_t;
 
 /* 登记一个包。同一架构只保留一个，后选的覆盖前一个。

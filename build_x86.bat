@@ -99,8 +99,10 @@ echo [build-x86] compiling teacher sources...
 if errorlevel 1 goto :fail
 
 set "SHARED=util.obj config.obj config_extra.obj ntpserver.obj lms_net.obj lms_rich.obj lms_img.obj"
-set "STUDENT= ntp.obj timeset.obj service.obj task.obj auth.obj startup.obj watermark.obj cguard.obj trayguard.obj netguard.obj lms_agent.obj lms_guard.obj lms_notify.obj lms_studentcfg.obj lms_rich.obj lms_img.obj window.obj main.obj"
-set "TEACHER= lms_teacher.obj lms_teachui.obj lms_roster.obj lms_inflate.obj lms_zip.obj lms_xlsx.obj lms_db.obj lms_update.obj lms_teachrich.obj lms_rich.obj lms_img.obj sqlite3.obj teacher_main.obj"
+REM lms_rich.obj / lms_img.obj are already in SHARED -- listing them again
+REM here caused LNK4042 (duplicate object). Keep them only in SHARED.
+set "STUDENT= ntp.obj timeset.obj service.obj task.obj auth.obj startup.obj watermark.obj cguard.obj trayguard.obj netguard.obj lms_agent.obj lms_guard.obj lms_notify.obj lms_studentcfg.obj window.obj main.obj"
+set "TEACHER= lms_teacher.obj lms_teachui.obj lms_roster.obj lms_inflate.obj lms_zip.obj lms_xlsx.obj lms_db.obj lms_update.obj lms_teachrich.obj sqlite3.obj teacher_main.obj"
 
 if defined RC_EXE (
   "%LINK_EXE%" %LFLAGS% /LIBPATH:"%SDKLIB%" /LIBPATH:"%SDKROOT%\Lib\%SDKVER%\ucrt\x86" ^
@@ -128,7 +130,7 @@ popd
 powershell -NoProfile -Command "Move-Item -Force '%OUTX86%\timesync_new.exe' '%EXE%' -ErrorAction Stop; Move-Item -Force '%OUTX86%\teacher_new.exe' '%TEXE%' -ErrorAction Stop; Copy-Item -Force '%EXE%' '%OUT%\timesync_x86.exe' -ErrorAction Stop; Copy-Item -Force '%TEXE%' '%OUT%\teacher_x86.exe' -ErrorAction Stop; Write-Host 'MOVE_OK'"
 if errorlevel 1 (
   echo MOVE_FAILED - new binaries kept at %OUTX86%\timesync_new.exe / teacher_new.exe ^(old ones may be running^)
-  exit /b 0
+  exit /b 2
 )
 
 del /q "%ROOT%\*.obj" "%ROOT%\resource.res" "%ROOT%\student.res" "%ROOT%\teacher.res" 2>nul

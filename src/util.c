@@ -123,7 +123,14 @@ void util_logf(int level, const char* fmt, ...) {
                 st.wYear, st.wMonth, st.wDay,
                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
                 lv[li], n, buf);
-        fflush(g_logFile);
+        /* 按级刷盘：ERROR 立即刷（出事时日志是唯一现场），INFO 及以下攒批。
+           此前每条 fflush 在高频日志（guard 每轮扫描）下是实打实的 IO 开销；
+           计数器在 g_lock 内累加，与文件指针同一临界区，无额外同步面。 */
+        static int s_sinceFlush = 0;
+        if (li >= LOG_LEVEL_ERROR || ++s_sinceFlush >= 50) {
+            fflush(g_logFile);
+            s_sinceFlush = 0;
+        }
     }
 
     /* also surface to debugger for dev */
@@ -224,6 +231,9 @@ void util_ensure_program_dir(void) {
 /* ------------------------------------------------------------------ */
 
 HANDLE util_single_instance(const char* name) {
+    /* CreateMutex 成功时不保证清零 last-error；上一个 API 若恰好留下
+       ERROR_ALREADY_EXISTS，不清零会把刚建的互斥误判为已存在并关掉它。 */
+    SetLastError(0);
     HANDLE h = CreateMutexA(NULL, TRUE, name);
     if (h && GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(h);
@@ -439,12 +449,115 @@ done:
     return ok;
 }
 
+bool util_random_bytes(unsigned char* out, int n) {
+    if (!out || n <= 0) return false;
+    BCRYPT_ALG_HANDLE hAlg = NULL;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_RNG_ALGORITHM, NULL, 0) != 0)
+        return false;
+    NTSTATUS st = BCryptGenRandom(hAlg, out, (ULONG)n, 0);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    return st == 0;   /* STATUS_SUCCESS */
+}
+
+/* HMAC-SHA256：提供者打开时加 HMAC 标志，CreateHash 的 pbSecret 直接传
+   原始密钥即可（不需要 GenerateSymmetricKey——那是为对称加密准备的；
+   此前误走那条路并把同一块 obj 同时给 key 与 hash，CreateHash 失败）。
+   用 CreateHash/HashData 老路径而不用 Win10+ 的 BCryptHash，保 Win7 目标。 */
+bool util_hmac_sha256(const unsigned char* key, int keylen,
+                      const unsigned char* data, int len,
+                      unsigned char out32[32]) {
+    if (!key || keylen <= 0 || !data || len < 0 || !out32) return false;
+    BCRYPT_ALG_HANDLE hAlg = NULL;
+    BCRYPT_HASH_HANDLE hHash = NULL;
+    PUCHAR obj = NULL;
+    DWORD objLen = 0, hashLen = 0, cb = 0;
+    bool ok = false;
+
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, NULL,
+                                    BCRYPT_ALG_HANDLE_HMAC_FLAG) != 0) goto done;
+    if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH,
+                          (PUCHAR)&objLen, sizeof(objLen), &cb, 0) != 0) goto done;
+    if (BCryptGetProperty(hAlg, BCRYPT_HASH_LENGTH,
+                          (PUCHAR)&hashLen, sizeof(hashLen), &cb, 0) != 0) goto done;
+    if (hashLen != 32) goto done;
+    obj = (PUCHAR)malloc(objLen);
+    if (!obj) goto done;
+    if (BCryptCreateHash(hAlg, &hHash, obj, objLen,
+                         (PUCHAR)key, (ULONG)keylen, 0) != 0) goto done;
+    if (len > 0 && BCryptHashData(hHash, (PUCHAR)data, (ULONG)len, 0) != 0) goto done;
+    if (BCryptFinishHash(hHash, out32, 32, 0) != 0) goto done;
+    ok = true;
+
+done:
+    if (hHash) BCryptDestroyHash(hHash);
+    if (obj) free(obj);
+    if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+    return ok;
+}
+
+bool util_hmac_sha256_file(const char* path,
+                           const unsigned char* key, int keylen,
+                           char* hex, int cap) {
+    if (hex && cap > 0) hex[0] = '\0';
+    if (!path || !path[0] || !key || keylen <= 0 || !hex || cap < 65) return false;
+
+    WCHAR wpath[MAX_PATH * 2] = L"";
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH * 2) <= 0) return false;
+
+    FILE* f = NULL;
+    if (_wfopen_s(&f, wpath, L"rb") != 0 || !f) return false;
+
+    BCRYPT_ALG_HANDLE hAlg = NULL;
+    BCRYPT_HASH_HANDLE hHash = NULL;
+    PUCHAR obj = NULL;
+    DWORD objLen = 0, hashLen = 0, cb = 0;
+    unsigned char digest[32];
+    bool ok = false;
+
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, NULL,
+                                    BCRYPT_ALG_HANDLE_HMAC_FLAG) != 0) goto done;
+    if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH,
+                          (PUCHAR)&objLen, sizeof(objLen), &cb, 0) != 0) goto done;
+    if (BCryptGetProperty(hAlg, BCRYPT_HASH_LENGTH,
+                          (PUCHAR)&hashLen, sizeof(hashLen), &cb, 0) != 0) goto done;
+    if (hashLen != 32) goto done;
+    obj = (PUCHAR)malloc(objLen);
+    if (!obj) goto done;
+    /* 同 util_hmac_sha256：CreateHash 的 secret 直接传原始密钥 */
+    if (BCryptCreateHash(hAlg, &hHash, obj, objLen,
+                         (PUCHAR)key, (ULONG)keylen, 0) != 0) goto done;
+
+    {
+        unsigned char buf[64 * 1024];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            if (BCryptHashData(hHash, buf, (ULONG)n, 0) != 0) goto done;
+        }
+        if (ferror(f)) goto done;
+    }
+    if (BCryptFinishHash(hHash, digest, 32, 0) != 0) goto done;
+
+    for (int i = 0; i < 32; i++)
+        _snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    hex[64] = '\0';
+    ok = true;
+
+done:
+    if (hHash) BCryptDestroyHash(hHash);
+    if (obj) free(obj);
+    if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+    fclose(f);
+    return ok;
+}
+
 int util_vercmp(const char* a, const char* b) {
     int va[4] = { 0, 0, 0, 0 };
     int vb[4] = { 0, 0, 0, 0 };
 
-    if (a) sscanf(a, "%d.%d.%d.%d", &va[0], &va[1], &va[2], &va[3]);
-    if (b) sscanf(b, "%d.%d.%d.%d", &vb[0], &vb[1], &vb[2], &vb[3]);
+    /* 加宽度限制：超长数字串喂 %d 是 UB（溢出）。版本号四段各限 6 位字符，
+       足够覆盖到 999999 的构建号，超长的段按截断值参与比较但不溢出。 */
+    if (a) sscanf(a, "%6d.%6d.%6d.%6d", &va[0], &va[1], &va[2], &va[3]);
+    if (b) sscanf(b, "%6d.%6d.%6d.%6d", &vb[0], &vb[1], &vb[2], &vb[3]);
 
     for (int i = 0; i < 4; i++) {
         if (va[i] > vb[i]) return 1;

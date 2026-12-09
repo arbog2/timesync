@@ -289,98 +289,98 @@ bool config_load(config_t* c, const char* path) {
         char key[64], val[512];
         if (!parse_kv(t, key, sizeof(key), val, sizeof(val))) continue;
 
-        if (strcmp(section, "server") == 0) {
-            if (strcmp(key, "address") == 0) {
+        if (_stricmp(section, "server") == 0) {
+            if (_stricmp(key, "address") == 0) {
                 strncpy(c->server, val, sizeof(c->server) - 1);
                 c->server[sizeof(c->server) - 1] = '\0';
-            } else if (strcmp(key, "port") == 0) {
+            } else if (_stricmp(key, "port") == 0) {
                 set_int(&c->port, val, key);
             }
-        } else if (strcmp(section, "sync") == 0) {
-            if (strcmp(key, "interval_minutes") == 0)
+        } else if (_stricmp(section, "sync") == 0) {
+            if (_stricmp(key, "interval_minutes") == 0)
                 set_int(&c->interval_minutes, val, key);
-            else if (strcmp(key, "retry_seconds") == 0)
+            else if (_stricmp(key, "retry_seconds") == 0)
                 set_int(&c->retry_seconds, val, key);
-            else if (strcmp(key, "timeout_ms") == 0)
+            else if (_stricmp(key, "timeout_ms") == 0)
                 set_int(&c->timeout_ms, val, key);
-            else if (strcmp(key, "max_offset_ms") == 0)
+            else if (_stricmp(key, "max_offset_ms") == 0)
                 set_int(&c->max_offset_ms, val, key);
-            else if (strcmp(key, "min_offset_ms") == 0)
+            else if (_stricmp(key, "min_offset_ms") == 0)
                 set_int(&c->min_offset_ms, val, key);
-            else if (strcmp(key, "force_enabled") == 0)
+            else if (_stricmp(key, "force_enabled") == 0)
                 set_bool(&c->force_enabled, val);
-            else if (strcmp(key, "force_flag") == 0)
+            else if (_stricmp(key, "force_flag") == 0)
                 set_bool(&c->force_flag, val);
-            else if (strcmp(key, "sync_on_start") == 0)
+            else if (_stricmp(key, "sync_on_start") == 0)
                 set_bool(&c->sync_on_start, val);
-            else if (strcmp(key, "allow_large_offset") == 0)
+            else if (_stricmp(key, "allow_large_offset") == 0)
                 set_bool(&c->allow_large_offset, val);
-        } else if (strcmp(section, "service") == 0) {
-            if (strcmp(key, "enabled") == 0)
+        } else if (_stricmp(section, "service") == 0) {
+            if (_stricmp(key, "enabled") == 0)
                 set_bool(&c->service_enabled, val);
-        } else if (strcmp(section, "log") == 0) {
-            if (strcmp(key, "file_enabled") == 0)
+        } else if (_stricmp(section, "log") == 0) {
+            if (_stricmp(key, "file_enabled") == 0)
                 set_bool(&c->log_enabled, val);
-            else if (strcmp(key, "file_path") == 0) {
+            else if (_stricmp(key, "file_path") == 0) {
                 strncpy(c->log_file, val, sizeof(c->log_file) - 1);
                 c->log_file[sizeof(c->log_file) - 1] = '\0';
-            } else if (strcmp(key, "level") == 0) {
+            } else if (_stricmp(key, "level") == 0) {
                 if (_stricmp(val, "debug") == 0)      c->log_level = LOG_LEVEL_DEBUG;
                 else if (_stricmp(val, "info") == 0)  c->log_level = LOG_LEVEL_INFO;
                 else if (_stricmp(val, "warn") == 0)  c->log_level = LOG_LEVEL_WARN;
                 else if (_stricmp(val, "error") == 0) c->log_level = LOG_LEVEL_ERROR;
             }
-        } else if (strcmp(section, "watermark") == 0) {
-            if (strcmp(key, "enabled") == 0)
+        } else if (_stricmp(section, "watermark") == 0) {
+            if (_stricmp(key, "enabled") == 0)
                 set_bool(&c->watermark_enabled, val);
-            else if (strcmp(key, "text") == 0) {
+            else if (_stricmp(key, "text") == 0) {
                 strncpy(c->watermark_text, val, sizeof(c->watermark_text) - 1);
                 c->watermark_text[sizeof(c->watermark_text) - 1] = '\0';
             }
-            else if (strcmp(key, "size") == 0)
+            else if (_stricmp(key, "size") == 0)
                 set_int(&c->watermark_size, val, "watermark_size");
-            else if (strcmp(key, "opacity") == 0)
+            else if (_stricmp(key, "opacity") == 0)
                 set_int(&c->watermark_opacity, val, "watermark_opacity");
-            else if (strcmp(key, "background") == 0)
+            else if (_stricmp(key, "background") == 0)
                 set_int(&c->watermark_background, val, "watermark_background");
-            else if (strcmp(key, "layer") == 0) {
+            else if (_stricmp(key, "layer") == 0) {
                 /* desktop（默认）贴桌面；top 永远置顶。
                    认不出的值保持默认，不猜。 */
                 if (_stricmp(val, "desktop") == 0)      c->watermark_on_top = false;
                 else if (_stricmp(val, "top") == 0)     c->watermark_on_top = true;
             }
-        } else if (strcmp(section, "netlock") == 0) {
-            if (strcmp(key, "enabled") == 0)
+        } else if (_stricmp(section, "netlock") == 0) {
+            if (_stricmp(key, "enabled") == 0)
                 set_bool(&c->netlock_enabled, val);
-            else if (strcmp(key, "block_ui") == 0)
+            else if (_stricmp(key, "block_ui") == 0)
                 set_bool(&c->netlock_block_ui, val);
-            else if (strcmp(key, "hide_settings") == 0)
+            else if (_stricmp(key, "hide_settings") == 0)
                 set_bool(&c->netlock_hide_settings, val);
-            else if (strcmp(key, "reenable_adapter") == 0)
+            else if (_stricmp(key, "reenable_adapter") == 0)
                 set_bool(&c->netlock_reenable, val);
-            else if (strcmp(key, "restore_config") == 0)
+            else if (_stricmp(key, "restore_config") == 0)
                 set_bool(&c->netlock_restore_cfg, val);
-        } else if (strcmp(section, "role") == 0) {
-            if (strcmp(key, "mode") == 0) {
+        } else if (_stricmp(section, "role") == 0) {
+            if (_stricmp(key, "mode") == 0) {
                 if (_stricmp(val, "teacher") == 0)      c->role = ROLE_TEACHER;
                 else if (_stricmp(val, "student") == 0) c->role = ROLE_STUDENT;
             }
-        } else if (strcmp(section, "link") == 0) {
-            if (strcmp(key, "teacher") == 0 || strcmp(key, "address") == 0) {
+        } else if (_stricmp(section, "link") == 0) {
+            if (_stricmp(key, "teacher") == 0 || _stricmp(key, "address") == 0) {
                 strncpy(c->link.host, val, sizeof(c->link.host) - 1);
                 c->link.host[sizeof(c->link.host) - 1] = '\0';
-            } else if (strcmp(key, "port") == 0) {
+            } else if (_stricmp(key, "port") == 0) {
                 set_int(&c->link.port, val, key);
-            } else if (strcmp(key, "token") == 0) {
+            } else if (_stricmp(key, "token") == 0) {
                 strncpy(c->link.token, val, sizeof(c->link.token) - 1);
                 c->link.token[sizeof(c->link.token) - 1] = '\0';
-            } else if (strcmp(key, "heartbeat") == 0) {
+            } else if (_stricmp(key, "heartbeat") == 0) {
                 set_int(&c->link.hb_sec, val, key);
             }
-        } else if (strcmp(section, "guard") == 0) {
-            if (strcmp(key, "enabled") == 0) {
+        } else if (_stricmp(section, "guard") == 0) {
+            if (_stricmp(key, "enabled") == 0) {
                 set_bool(&c->guard.enabled, val);
-            } else if (strcmp(key, "interval_ms") == 0) {
+            } else if (_stricmp(key, "interval_ms") == 0) {
                 set_int(&c->guard.interval_ms, val, key);
             } else if (strncmp(key, "keep", 4) == 0 && isdigit((unsigned char)key[4])) {
                 int idx = atoi(key + 4) - 1;

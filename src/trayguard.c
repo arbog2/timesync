@@ -42,10 +42,29 @@ static void build_quit_mark_path(void) {
     s_quitMark[MAX_PATH - 1] = L'\0';
 }
 
+/* 退出标记只认新鲜的：内容是写入时的 unix 时间戳，24 小时内的才算数。
+   此前只看文件存在——残留一个旧标记（上次退出没来得及清理、或有人预先
+   放一个）会让看门狗永久不拉托盘。标记写在学生可写的目录里，伪造门槛
+   本就不高，新鲜度至少让"放一个一劳永逸"的玩法失效。读不到/解析不出
+   时间戳按不存在处理（宁可拉回来，也不要被一个坏标记瘫痪看门狗）。 */
+#define TG_QUITMARK_MAX_AGE_SEC (24LL * 3600)
 static bool quit_mark_exists(void) {
     if (!s_quitMark[0]) build_quit_mark_path();
     if (!s_quitMark[0]) return false;
-    return GetFileAttributesW(s_quitMark) != INVALID_FILE_ATTRIBUTES;
+    HANDLE h = CreateFileW(s_quitMark, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char buf[64] = "";
+    DWORD rd = 0;
+    BOOL ok = ReadFile(h, buf, sizeof(buf) - 1, &rd, NULL);
+    CloseHandle(h);
+    if (!ok || rd == 0) return false;
+    buf[rd] = '\0';
+    long long ts = _strtoi64(buf, NULL, 10);
+    if (ts <= 0) return false;
+    long long age = (long long)time(NULL) - ts;
+    return age >= -60 && age <= TG_QUITMARK_MAX_AGE_SEC;
 }
 
 void trayguard_note_user_quit(void) {
@@ -84,6 +103,14 @@ void trayguard_clear_quit_mark(void) {
    --once 这类短命提权进程也会被算成"在跑"，后果只是"多等几轮才拉起"，
    换来的是不需要跨进程读 PEB / 不起 WMI。 */
 static bool other_timesync_running(void) {
+    /* 先看单实例互斥体：只有真托盘进程持有 "Local\LANTimeSync"，
+       同名文件的假副本/改名进程骗不过它。此前只看 exe 名，学生放一个
+       同名空转进程即可让看门狗永不拉回真托盘。
+       互斥体打不开（权限视图差异、进程正在启动的窗口期）再回退到 exe 名
+       枚举，两者都不命中才判"没在跑"，避免误判后重复拉起多开。 */
+    HANDLE mt = OpenMutexA(SYNCHRONIZE, FALSE, "Local\\LANTimeSync");
+    if (mt) { CloseHandle(mt); return true; }
+
     DWORD self = GetCurrentProcessId();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return true;   /* 枚举失败：保守当作还在 */

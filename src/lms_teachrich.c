@@ -228,8 +228,10 @@ void lms_teachrich_on_command(HWND rich, int id) {
 #define BAR_PAD       6
 
 static void bar_layout(int* rows, int* cols, int* cellW, int* cellH) {
+    /* 此前是 GetClientRect(s_bar, &w)：把 16 字节 RECT 写进单个 int 栈变量，
+       写穿相邻局部变量，且 w 恰好读到 left(=0) 导致永远单列。必须用 RECT。 */
     int w = 0;
-    if (s_bar) GetClientRect(s_bar, &w);
+    if (s_bar) { RECT rc; if (GetClientRect(s_bar, &rc)) w = rc.right - rc.left; }
     int c = (w - BAR_PAD * 2) / (BAR_THUMB_W + BAR_PAD);
     if (c < 1) c = 1;
     *cols = c;
@@ -414,7 +416,13 @@ static bool try_import_clip(void) {
     int rc = lms_teachrich_import_clipboard(err, sizeof(err));
     if (rc == 0) return true;            /* 图片已进图片条，正文不动 */
     if (rc == -1) return false;          /* 剪贴板里没有图片，按原样处理 */
-    if (err[0]) MessageBoxW(NULL, err, L"插入图片", MB_ICONWARNING);
+    if (err[0]) {
+        /* err 是 UTF-8 窄串：转宽再弹（直接传宽 API 是字节流误读，编译告警 C4133） */
+        WCHAR werr[256] = L"";
+        MultiByteToWideChar(CP_UTF8, 0, err, -1, werr, 256);
+        werr[255] = L'\0';
+        MessageBoxW(NULL, werr, L"插入图片", MB_ICONWARNING);
+    }
     return true;                         /* 已经报过错，别再往下传 */
 }
 

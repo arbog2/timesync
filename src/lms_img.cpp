@@ -167,10 +167,15 @@ static int finish(Gdiplus::GpImage* src, lms_img_t* out) {
     lms_img_t tmp;
     memset(&tmp, 0, sizeof(tmp));
     int rc = encode_png(fit, &tmp);
-    Gdip::GdipDisposeImage(fit);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        Gdip::GdipDisposeImage(fit);
+        return rc;
+    }
 
-    /* 还是超限就缩到 60% 再来一次；再不行就放弃，别把超大图塞进协议 */
+    /* 还是超限就缩到 60% 再来一次；再不行就放弃，别把超大图塞进协议。
+       缩放源用 fit 本身——此前这里在 DisposeImage(fit) 之后还拿 fit 绘制，
+       是 use-after-dispose，超限图片进来必触发。fit 必须活到最后一次绘制
+       用完，统一在本函数末尾（或失败出口）释放。 */
     if (tmp.len > IMG_MAX_BYTES) {
         int nw = (int)(w * 0.6), nh = (int)(h * 0.6);
         if (nw >= 80 && nh >= 80) {
@@ -196,6 +201,7 @@ static int finish(Gdiplus::GpImage* src, lms_img_t* out) {
         }
     }
 
+    Gdip::GdipDisposeImage(fit);
     if (tmp.len > IMG_MAX_BYTES) {
         lms_img_free(&tmp);
         return -3;
@@ -347,10 +353,28 @@ int lms_img_from_clipboard(lms_img_t* out, char* err, int errcap) {
     return rc;
 }
 
+/* 解码前先看 PNG 头部声明的尺寸：字节数小不代表像素少（高度压缩的纯色大图
+   头部可声明上亿像素），GDI+ 真解码会先按声明尺寸分配。协议图片恒为 PNG，
+   这里只认 IHDR；读不出的（截断/非 PNG）一律拒绝解码。 */
+static bool png_dims_ok(const unsigned char* png, int len) {
+    static const unsigned char SIG[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+    if (!png || len < 24 || memcmp(png, SIG, 8) != 0 ||
+        memcmp(png + 12, "IHDR", 4) != 0) return false;
+    unsigned w = ((unsigned)png[16] << 24) | ((unsigned)png[17] << 16) |
+                 ((unsigned)png[18] << 8) | (unsigned)png[19];
+    unsigned h = ((unsigned)png[20] << 24) | ((unsigned)png[21] << 16) |
+                 ((unsigned)png[22] << 8) | (unsigned)png[23];
+    if (w == 0 || h == 0) return false;
+    if (w > 16000 || h > 16000) return false;
+    if ((unsigned long long)w * (unsigned long long)h > 64000000ULL) return false; /* 64MP */
+    return true;
+}
+
 bool lms_img_size(const lms_img_t* img, int* w, int* h) {
     if (w) *w = 0;
     if (h) *h = 0;
     if (!img || !img->png || img->len <= 0) return false;
+    if (!png_dims_ok(img->png, img->len)) return false;
     if (img->w > 0 && img->h > 0) {
         if (w) *w = img->w;
         if (h) *h = img->h;
@@ -393,6 +417,7 @@ void lms_img_draw_thumb(HDC dc, const lms_img_t* img, RECT rc) {
        w/h 为 0 在这里直接 return，结果是缩略图格子全空白。 */
     if (!dc || !img || !img->png || img->len <= 0) return;
     if (img->len > LMS_MAX_IMG_BYTES) return;   /* 长度异常说明数据已被破坏，别硬解 */
+    if (!png_dims_ok(img->png, img->len)) return; /* 字节小也可能声明巨图，先看 IHDR */
     if (rc.right <= rc.left || rc.bottom <= rc.top) return;
     if (!lms_img_init()) return;
 

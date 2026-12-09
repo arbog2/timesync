@@ -96,6 +96,20 @@ const char* util_arch(void);
 /* 文件 SHA-256，输出 64 位小写十六进制。cap 至少 65。 */
 bool util_sha256_file(const char* path, char* hex, int cap);
 
+/* 随机字节（BCryptGenRandom）。挑战应答的 nonce 用它，失败返回 false。 */
+bool util_random_bytes(unsigned char* out, int n);
+
+/* HMAC-SHA256（key 为任意长度字节）。out32 输出 32 字节摘要。 */
+bool util_hmac_sha256(const unsigned char* key, int keylen,
+                      const unsigned char* data, int len,
+                      unsigned char out32[32]);
+
+/* 文件流式 HMAC-SHA256，输出 64 位小写十六进制。cap 至少 65。
+   更新包整包认证用：与 util_sha256_file 同一遍历方式，分块读不占内存。 */
+bool util_hmac_sha256_file(const char* path,
+                           const unsigned char* key, int keylen,
+                           char* hex, int cap);
+
 /* 四段版本比较：a>b 返回 1，相等 0，a<b 返回 -1。
    必须按整数逐段比，字符串比较会让 "1.10" 小于 "1.9"。 */
 int util_vercmp(const char* a, const char* b);

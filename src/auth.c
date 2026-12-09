@@ -2,6 +2,8 @@
 #define _UNICODE
 #include "auth.h"
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <bcrypt.h>
 #include <stdio.h>
 #include <string.h>
@@ -11,6 +13,25 @@
 #define AUTH_SALT_LEN 16
 #define AUTH_HASH_LEN 32
 #define AUTH_ITER 120000
+
+/* auth.dat 单独收紧 ACL：ProgramData\LANTimeSync 目录对 BUILTIN\Users 放开了
+   读写，auth.dat 若沿用目录继承，登录学生可覆写它（尺寸改掉即等同没有密码，
+   auth_is_set 按文件尺寸判）。这里写完后设一张只含 BA/SY/CO(创建者所有者，首次
+   设置密码的人)的 DACL：属主通常是装机/维护的老师账号，学生写不进去。
+   非属主进程想改密码会在 CreateFile(CREATE_ALWAYS) 先失败，界面会如实报错。
+   设 ACL 失败不回滚已写好的密码文件（只记日志），避免"设了但存不住"。 */
+static void auth_restrict_acl(const char* path) {
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FA;;;CO)", SDDL_REVISION_1, &sd, NULL))
+        return;
+    PACL dacl = NULL;
+    BOOL present = FALSE, defaulted = FALSE;
+    if (GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && dacl)
+        SetNamedSecurityInfoA((LPSTR)path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                              NULL, NULL, dacl, NULL);
+    LocalFree(sd);
+}
 
 static void auth_path(char* out, size_t cap) {
     char prog[MAX_PATH]="";
@@ -100,6 +121,7 @@ bool auth_set(const char* password_utf8) {
     BOOL w1=WriteFile(h,salt,AUTH_SALT_LEN,&wr,NULL);
     BOOL w2=w1 && WriteFile(h,hash,AUTH_HASH_LEN,&wr,NULL);
     CloseHandle(h);
+    if (w2) auth_restrict_acl(path);
     SecureZeroMemory(hash,sizeof(hash));
     SecureZeroMemory(salt,sizeof(salt));
     if(!w2) DeleteFileA(path);

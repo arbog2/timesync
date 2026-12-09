@@ -57,6 +57,16 @@ void lms_unescape(const char* in, char* out, int cap);
 char* lms_b64_encode(const unsigned char* in, int n);
 int   lms_b64_decode(const char* in, unsigned char* out, int cap);
 
+/* 十六进制小写编码（nonce 用）。out 至少 2*n+1 字节。 */
+void lms_hex_encode(const unsigned char* in, int n, char* out);
+
+/* 从共享密钥派生子密钥：HMAC-SHA256(token, label)。两端各算一次即可，
+   token 原文不直接作 HMAC key 也避免不同用途共用一个密钥面。 */
+bool lms_derive_key(const char* token, const char* label, unsigned char out32[32]);
+
+/* HMAC-SHA256(key32, data 文本) 的十六进制（64 字 + NUL）。cap 至少 65。 */
+bool lms_hmac_hex(const unsigned char* key32, const char* data, char* hex, int cap);
+
 /* ---- socket ---- */
 bool   lms_set_nonblock(SOCKET s);
 SOCKET lms_connect(const char* host, int port, int timeout_ms);

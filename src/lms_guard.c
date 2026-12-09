@@ -210,16 +210,14 @@ static DWORD spawn(const WCHAR* path) {
             return pi.dwProcessId;
         }
         SetLastError(err);
-        LOG_WARN("guard: CreateProcessAsUser failed err=%lu, fallback to current token", err);
+        LOG_WARN("guard: CreateProcessAsUser failed err=%lu", err);
     }
 
-    if (CreateProcessW(path, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-        LOG_INFO("guard: started %ls (pid=%lu, fallback)",
-                 path, (unsigned long)pi.dwProcessId);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return pi.dwProcessId;
-    }
+    /* 不能回退到 CreateProcessW(当前令牌)：服务进程里那就是 SYSTEM 身份。
+       keep 条目来自学生可写的配置文件（或伪造教师的 GUARD_SET），拿不到
+       降权令牌时宁可这一轮不拉起，也不能以 SYSTEM 执行该路径。此前版本
+       有这段回退，与本函数上方"降权后不存在提权"的注释直接矛盾。 */
+    LOG_WARN("guard: no downgraded token available, keep entry not started: %ls", path);
     return 0;
 }
 
@@ -268,9 +266,18 @@ static void scan(const guard_cfg_t* p) {
     if (n == 0) return;
 
     DWORD me = GetCurrentProcessId();
-    for (int i = 0; i < n; i++) {
-        if (s_procs[i].pid == me) continue;
-        if (!s_procs[i].path[0]) query_path(s_procs[i].pid, s_procs[i].path, sizeof(s_procs[i].path));
+    /* 路径不再全表查：此前每轮对上千进程 OpenProcess+QueryFullProcessImageName，
+       老双核机房上是可见的常驻开销。block 只按 exe 名判（不需要路径）；
+       keep 的全路径比对只对"文件名与 keep 条目同名"的候选进程查路径，
+       候选通常为零至两个。查不到路径时 path_matches 本就按文件名兜底。 */
+    for (int k = 0; k < p->keep_n && k < 16; k++) {
+        if (!p->keep[k][0]) continue;
+        const char* base = path_base(p->keep[k]);
+        for (int i = 0; i < n; i++) {
+            if (s_procs[i].pid == me || s_procs[i].path[0]) continue;
+            if (_stricmp(s_procs[i].name, base) == 0)
+                query_path(s_procs[i].pid, s_procs[i].path, sizeof(s_procs[i].path));
+        }
     }
 
     /* 黑名单：按 exe 名匹配，发现即结束 */

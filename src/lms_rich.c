@@ -148,17 +148,29 @@ void lms_rich_to_plain(const char* rtf, int len, char* out, int cap) {
                 continue;
             }
             if (nx == 'u') {                 /* \uNNNN? */
-                int j = i + 2, neg = 0, v = 0;
+                /* 饱和累积防溢出（digits 无上限时 v*10 是 UB）；负数码点按
+                   RTF 约定取补码语义（-32512 这类是高代理项的写法），先无符号
+                   化再处理代理对。 */
+                int j = i + 2, neg = 0;
+                long long vll = 0;
                 if (j < len && rtf[j] == '-') { neg = 1; j++; }
                 int digits = 0;
                 while (j < len && rtf[j] >= '0' && rtf[j] <= '9') {
-                    v = v * 10 + (rtf[j] - '0');
+                    if (vll < 2000000000LL) vll = vll * 10 + (rtf[j] - '0');
                     j++;
                     digits++;
                 }
                 if (digits > 0) {
+                    unsigned cp = neg ? (unsigned)(65536LL - vll) : (unsigned)vll;
                     flush_bytes(w, cap, &wn, gbk, &bn);
-                    wide_append(w, cap, &wn, (WCHAR)(neg ? -v : v));
+                    if (cp >= 0x10000 && cp <= 0x10FFFF) {
+                        /* 代理对：生成 RTF 的编辑器写 emoji 时是 \uN? 形式 */
+                        cp -= 0x10000;
+                        wide_append(w, cap, &wn, (WCHAR)(0xD800 + (cp >> 10)));
+                        wide_append(w, cap, &wn, (WCHAR)(0xDC00 + (cp & 0x3FF)));
+                    } else {
+                        wide_append(w, cap, &wn, (WCHAR)cp);
+                    }
                     if (j < len && rtf[j] == '?') j++;
                     i = j - 1;
                     continue;

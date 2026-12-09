@@ -351,8 +351,16 @@ cguard_result_t cguard_tick(const config_t* live, char* outCfgPath, size_t outCa
                 return restore_from_lastgood("external change failed every sync")
                        ? say(CGUARD_RESTORED, outCfgPath, outCap) : CGUARD_NONE;
             }
-            if (s_extOk > 0)
-                LOG_INFO("external config change accepted after a successful sync");
+            if (s_extOk > 0) {
+                /* 定位说明（原先写“配置完整性守卫”，易误解为安全机制）：
+                   守卫只防“环回/不可用”这类把校时弄坏的改动；外部把 server
+                   改到某个能正常应答的地址（哪怕是攻击者控制的假服务器），
+                   宽限期内同步成功即被采纳并固化。这里至少把 server 打进日志，
+                   让事后排查能看到“何时换过源”。 */
+                LOG_WARN("external config change accepted after a successful sync (server=%s); "
+                         "guard only rejects pointless/unusable configs, not malicious servers",
+                         live ? live->server : "?");
+            }
             s_extTick = 0;
             s_extOk   = 0;
             s_extFail = 0;

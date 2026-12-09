@@ -158,6 +158,7 @@ static bool ng_run_netsh(const WCHAR* args) {
     DWORD w = WaitForSingleObject(pi.hProcess, 20000);
     DWORD code = 1;
     if (w == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    else TerminateProcess(pi.hProcess, 1);   /* 超时不再留僵子进程（与 startup 一致） */
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     if (w != WAIT_OBJECT_0) {

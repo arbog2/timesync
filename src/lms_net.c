@@ -7,6 +7,7 @@
 #include <stdlib.h>
 
 #include "lms_net.h"
+#include "util.h"
 
 /* ------------------------------------------------------------------ */
 /* 缓冲                                                                */
@@ -250,7 +251,14 @@ bool lms_msg_get(const char* payload, const char* key, char* out, int cap) {
 int lms_msg_get_int(const char* payload, const char* key, int def) {
     char tmp[64];
     if (!lms_msg_get(payload, key, tmp, sizeof(tmp)) || !tmp[0]) return def;
-    return atoi(tmp);
+    /* strtol + 钳制到 int 区间：atoi 对超范围输入的行为不可移植（回绕/截断），
+       网络输入的长度类字段回绕成负数曾是真实绕过面，故在此统一收口。 */
+    char* end = NULL;
+    long v = strtol(tmp, &end, 10);
+    if (end == tmp) return def;
+    if (v > 2147483647L) v = 2147483647L;
+    if (v < (-2147483647L - 1L)) v = (-2147483647L - 1L);
+    return (int)v;
 }
 
 /* ------------------------------------------------------------------ */
@@ -417,4 +425,32 @@ int lms_b64_decode(const char* in, unsigned char* out, int cap) {
         }
     }
     return o;
+}
+
+void lms_hex_encode(const unsigned char* in, int n, char* out) {
+    static const char* H = "0123456789abcdef";
+    if (!out) return;
+    out[0] = '\0';
+    if (!in || n <= 0) return;
+    for (int i = 0; i < n; i++) {
+        out[i * 2]     = H[(in[i] >> 4) & 0xF];
+        out[i * 2 + 1] = H[in[i] & 0xF];
+    }
+    out[n * 2] = '\0';
+}
+
+bool lms_derive_key(const char* token, const char* label, unsigned char out32[32]) {
+    if (!token || !token[0] || !label || !out32) return false;
+    return util_hmac_sha256((const unsigned char*)token, (int)strlen(token),
+                            (const unsigned char*)label, (int)strlen(label), out32);
+}
+
+bool lms_hmac_hex(const unsigned char* key32, const char* data, char* hex, int cap) {
+    if (hex && cap > 0) hex[0] = '\0';
+    if (!key32 || !data || !hex || cap < 65) return false;
+    unsigned char mac[32];
+    if (!util_hmac_sha256(key32, 32, (const unsigned char*)data,
+                          (int)strlen(data), mac)) return false;
+    lms_hex_encode(mac, 32, hex);
+    return true;
 }

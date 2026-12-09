@@ -85,6 +85,7 @@ bool task_sync_once_c(const config_t* cfg, task_state_t* st, task_cancel_fn canc
                         : (rc == -8)  ? "server unsynchronized"
                         : (rc == -9)  ? "bad protocol version"
                         : (rc == -11) ? "server kiss-o'-death"
+                        : (rc == -12) ? "reply origin/source mismatch"
                         : "ntp error";
         set_error(st, "%s", why);
         InterlockedIncrement(&st->failed_count);

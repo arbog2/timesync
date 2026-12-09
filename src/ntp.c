@@ -101,6 +101,7 @@ int ntp_sync(const char* host, int port, int timeout_ms, ntp_result_t* r) {
 
     ntp_packet_t pkt;
     build_request(&pkt);
+    uint64_t want_originate = pkt.transmit_timestamp;   /* 主机序原值，验回包用 */
     pkt.transmit_timestamp = hton64(pkt.transmit_timestamp);
 
     uint64_t t0 = now_unix_fixed();              /* client send time (unix) */
@@ -108,6 +109,7 @@ int ntp_sync(const char* host, int port, int timeout_ms, ntp_result_t* r) {
                     (const struct sockaddr*)&srv, sizeof(srv));
     if (sr == SOCKET_ERROR) { closesocket(s); return -7; }
 
+    if (s >= FD_SETSIZE) { closesocket(s); return -5; }  /* FD_SET 会写穿 fd_set */
     fd_set fds;
     FD_ZERO(&fds);
     FD_SET(s, &fds);
@@ -118,8 +120,16 @@ int ntp_sync(const char* host, int port, int timeout_ms, ntp_result_t* r) {
     if (sel <= 0) { closesocket(s); return -2; }   /* timeout */
 
     char buf[512];
-    int rl = recvfrom(s, buf, sizeof(buf), 0, NULL, NULL);
+    SOCKADDR_IN from;
+    int fromlen = (int)sizeof(from);
+    int rl = recvfrom(s, buf, sizeof(buf), 0, (struct sockaddr*)&from, &fromlen);
     if (rl < 48) { closesocket(s); return -3; }
+    /* 来源与回显校验：无此校验时同网段任何主机抢答一个伪造响应即可任意
+       定钟（任务层虽有 100 年钳制，分钟级漂移仍可任意指定）。至少要求
+       源地址等于请求的服务器、originate 等于本次发送时间戳。 */
+    if (from.sin_addr.s_addr != srv.sin_addr.s_addr ||
+        from.sin_port != srv.sin_port) { closesocket(s); return -12; }
+    if (ntoh64(buf + 24) != want_originate) { closesocket(s); return -12; }
 
     uint64_t t4 = now_unix_fixed();              /* client receive time */
     closesocket(s);

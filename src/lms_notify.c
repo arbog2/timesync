@@ -27,13 +27,13 @@
 #define IDC_CK_HINT     3015
 #define IDC_CK_BTN      3016
 
-#define MSG_CARD_W      440
+#define MSG_CARD_W      400
 #define MSG_CARD_H      200     /* 兜底高度/初始值，真实高度按正文测算 */
 #define CK_CARD_W       440
 #define CK_CARD_H       300
 
 /* 卡片纵向分三段：顶部留白 + 正文 + 页脚。去掉标题后正文吃满这两段之间的
-   全部空间，正文宽也从 360 加到 400——同样字号一行多放 4~5 个汉字。 */
+   全部空间；宽度 400 时正文可用 360。 */
 #define CARD_PAD_X      20
 #define CARD_PAD_TOP    14
 #define CARD_FOOT_H     44
@@ -171,7 +171,9 @@ static LRESULT CALLBACK LayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetWindowPos(s_imgView, HWND_TOPMOST, 0, 0, 0, 0,
                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
-            if (s_ckActive && !s_ckDone && GetTickCount() > s_ckDeadline) {
+            /* 无符号减法：裸 > 在 GetTickCount 回绕后永不成立，签到锁屏
+               到点不会自动解锁。与 agent 的 nextRetry 同一修法。 */
+            if (s_ckActive && !s_ckDone && (int)(GetTickCount() - s_ckDeadline) > 0) {
                 /* 教师端崩溃/断线时的兜底：到点自动解锁，不能把学生永远锁在
                    签到页上。教师端恢复后会看到缺勤。 */
                 LOG_WARN("lms-ui: checkin deadline reached, auto unlock");
@@ -238,15 +240,18 @@ static DWORD CALLBACK rtf_in_cb(DWORD_PTR cookie, BYTE* buf, LONG cb, LONG* pcb)
 static HWND rich_body_create(HWND parent, int id, int x, int y, int w, int h) {
     if (!rich_ok()) return NULL;
     /* ES_READONLY：消息正文是给学生看的，不能让他改。
-       可编辑还会带来选区/光标闪烁，正文一出现就带着高亮，看着像格式错了。 */
-    HWND r = CreateWindowExW(WS_EX_CLIENTEDGE, RICH_CLASS, L"",
+       可编辑还会带来选区/光标闪烁，正文一出现就带着高亮，看着像格式错了。
+       不要 WS_EX_CLIENTEDGE：卡片本身是白底，正文也是白底，加了 3D 边框
+       就会在卡片中间框出一个灰盒子，看着像输入框而不是消息内容。 */
+    HWND r = CreateWindowExW(0, RICH_CLASS, L"",
                              WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE |
                              ES_READONLY,
                              x, y, w, h, parent, (HMENU)(INT_PTR)id,
                              GetModuleHandleW(NULL), NULL);
     if (!r) return NULL;
     SendMessageW(r, EM_SETBKGNDCOLOR, 0, (LPARAM)RGB(255, 255, 255));
-    SendMessageW(r, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 4);
+    /* 不加左右内边距：正文的左边缘要和下面的「来自教师机 · 时间」对齐，
+       原来那 4px 是给边框留的，边框没了就多余了。 */
     /* RichEdit 默认不插入 OLE 对象（ECOOBJECT 没开），粘进来的 Word 内容
        只会变成纯文本和 RTF 格式，不用再额外关。 */
     SendMessageW(r, EM_SETUNDOLIMIT, 0, 0);
@@ -277,10 +282,11 @@ static bool rich_load_rtf(HWND h, const char* rtf, int len) {
     return es.dwError == 0;
 }
 
-/* 图片区：每行 3 张，缩略图 88x64 */
+/* 图片区：每行 3 张。缩略图尺寸按卡片正文宽 360 反算，3 张加间距正好铺满
+   （3×112 + 4×6 = 360），不留右侧空档；高度按 88×64 的比例约 82。 */
 #define IMG_COLS   3
-#define IMG_TH_W   88
-#define IMG_TH_H   64
+#define IMG_TH_W   112
+#define IMG_TH_H   82
 #define IMG_GAP    6
 
 static int rich_img_rows(const lms_rich_payload_t* p) {
@@ -699,7 +705,8 @@ static void card_layout(HWND body, HWND imgbar, HWND foot, HWND btn,
     if (body) MoveWindow(body, CARD_PAD_X, CARD_PAD_TOP, bw, bodyH, TRUE);
     if (imgbar)
         MoveWindow(imgbar, CARD_PAD_X, CARD_PAD_TOP + bodyH + 8, bw, imgH, TRUE);
-    if (foot) MoveWindow(foot, CARD_PAD_X, cardH - 36, 260, 20, TRUE);
+    /* 页脚文字给按钮让位：卡片 400 宽时 260 会和「确认」贴在一起 */
+    if (foot) MoveWindow(foot, CARD_PAD_X, cardH - 36, bw - 108, 20, TRUE);
     if (btn) MoveWindow(btn, MSG_CARD_W - 116, cardH - 42, 96, 30, TRUE);
 }
 
@@ -850,7 +857,7 @@ static void show_pin(lms_ui_msg_t* m) {
 
     /* 富文本要加载完才知道真实高度：量出来再定卡片高度，然后统一排一遍 */
     if (pay && hBody) {
-        int need = rich_content_height(hBody, bodyW - 12);
+        int need = rich_content_height(hBody, bodyW - 6);
         if (need > 0) {
             if (need < 72) need = 72;
             bodyH = (need < bmax) ? need : bmax;
@@ -989,7 +996,7 @@ static void show_message(lms_ui_msg_t* m) {
 
     /* 富文本加载完才知道真实高度：量出来再定卡片高度并重排 */
     if (pay && hBody) {
-        int need = rich_content_height(hBody, bodyW - 12);
+        int need = rich_content_height(hBody, bodyW - 6);
         if (need > 0) {
             if (need < 72) need = 72;
             bodyH = (need < bmax) ? need : bmax;

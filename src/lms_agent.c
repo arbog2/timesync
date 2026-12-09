@@ -55,6 +55,10 @@ static struct {
     volatile LONG reconnectSeq;
     volatile LONG dropConn;        /* UI 请求断开：连接线程看到后自己关 socket */
 
+    char        nonce1[33];     /* 本次连接的挑战随机数（hex），_AUTH 回应用 */
+    char        nonce2[33];     /* 教师回的随机数（hex） */
+    bool        teacher_ok;     /* HELLO_OK 的 tauth 验毕：教师身份可信，才收高危指令 */
+
     bool        inCheckin;
     char        ckSid[32];
     char        ckName[32];
@@ -240,6 +244,8 @@ static void disconnect(const char* why) {
     if (a.s != INVALID_SOCKET) closesocket(a.s);
     a.s = INVALID_SOCKET;
     a.connected = false;
+    a.teacher_ok = false;
+    a.nonce1[0] = a.nonce2[0] = '\0';
     lms_buf_clear(&a.in);
     lms_buf_clear(&a.out);
     LeaveCriticalSection(&a.cs);
@@ -697,6 +703,7 @@ static struct {
     long long size;
     long long written;
     char      sha256[65];
+    char      hmac[65];      /* BEGIN 带的整包 HMAC（派生密钥），验签凭证 */
     char      build[32];
     char      arch[8];
     bool      ready;                /* 校验通过，等生效 */
@@ -746,21 +753,49 @@ static void upd_drop(void) {
     memset(&s_upd, 0, sizeof(s_upd));
 }
 
+/* 更新包验签：用本机配置的共享密钥派生子密钥对落盘文件算 HMAC，
+   与 BEGIN 登记的期望值比对（恒定时间巡行比）。token 为空或 BEGIN
+   未带 hmac（老教师）一律判失败——验签是“包从哪来”的唯一凭证。 */
+static bool upd_verify_hmac(const char* path, const char* expect_hmac) {
+    if (!path || !path[0] || !expect_hmac || !expect_hmac[0]) return false;
+    config_t snap;
+    copy_cfg(&snap);
+    if (!snap.link.token[0]) return false;
+    unsigned char key[32];
+    char actual[65] = "";
+    if (!lms_derive_key(snap.link.token, LMS_UPD_LABEL, key)) return false;
+    if (!util_hmac_sha256_file(path, key, 32, actual, sizeof(actual))) return false;
+    unsigned diff = 0;
+    for (int i = 0; i < 64; i++) diff |= (unsigned)(unsigned char)(actual[i] ^ expect_hmac[i]);
+    return diff == 0;
+}
+
 static void upd_on_begin(const char* payload) {
     unsigned id = (unsigned)lms_msg_get_int(payload, "id", 0);
-    char build[32] = "", arch[8] = "", sha[65] = "";
+    char build[32] = "", arch[8] = "", sha[65] = "", hmac[65] = "";
     lms_msg_get(payload, "build", build, sizeof(build));
     lms_msg_get(payload, "arch", arch, sizeof(arch));
     lms_msg_get(payload, "sha256", sha, sizeof(sha));
+    lms_msg_get(payload, "hmac", hmac, sizeof(hmac));
+
+    /* 教师未验毕不收包：没有可信教师身份证明时整包验签无从谈起 */
+    if (!a.teacher_ok) {
+        upd_result(id, "rejected", "教师未通过密钥校验", "");
+        return;
+    }
     int total = lms_msg_get_int(payload, "total", 0);
     int chunk = lms_msg_get_int(payload, "chunk", LMS_MAX_CHUNK);
     long long size = lms_msg_get_int(payload, "size", 0);
 
     upd_drop();
 
+    /* 接收侧自设上限：合法学生端 exe 只有数 MB，超过 128MB 必是发错包或
+       恶意填充磁盘的声明。total 必须与 size/chunk 对上，防声明与实发不一致
+       让循环永远等不到最后一块（此前只查 >0）。 */
     if (id == 0 || total <= 0 || chunk <= 0 || chunk > LMS_MAX_CHUNK ||
-        size <= 0 || !sha[0] || !build[0]) {
-        upd_result(id, "rejected", "包信息不完整", "");
+        size <= 0 || size > 128LL * 1024 * 1024 || !sha[0] || !build[0] ||
+        total != (int)((size + chunk - 1) / chunk)) {
+        upd_result(id, "rejected", "包信息不完整或超出上限", "");
         return;
     }
 
@@ -804,6 +839,7 @@ static void upd_on_begin(const char* payload) {
     s_upd.size = size;
     s_upd.written = 0;
     util_utf8_copy(s_upd.sha256, sizeof(s_upd.sha256), sha);
+    util_utf8_copy(s_upd.hmac, sizeof(s_upd.hmac), hmac);
     util_utf8_copy(s_upd.build, sizeof(s_upd.build), build);
     util_utf8_copy(s_upd.arch, sizeof(s_upd.arch), arch);
     s_upd.ready = false;
@@ -871,6 +907,14 @@ static void upd_on_end(void) {
         upd_drop();
         return;
     }
+    /* 整包 HMAC 验签：sha256 是发送方自带的值（谁发包谁填），只能防传输
+       损坏；HMAC 用共享密钥派生，伪造发送方造不出来，才是可用性凭证。 */
+    if (!upd_verify_hmac(path, s_upd.hmac)) {
+        upd_result(s_upd.id, "failed", "签名校验不符", "");
+        LOG_WARN("lms: update hmac mismatch, refusing package");
+        upd_drop();
+        return;
+    }
 
     s_upd.ready = true;
     LOG_INFO("lms: update downloaded %s, waiting for apply", s_upd.build);
@@ -887,6 +931,21 @@ static void upd_on_apply(const char* payload) {
         return;
     }
     if (s_upd.applying) return;
+
+    /* 生效前重验：.part 放在学生可写的 ProgramData 目录里，READY 到点
+       「生效」之间有窗口期，本机用户若替换了文件，这里不再验就直接装。
+       sha 与 HMAC 各验一遍（sha 是登记值，HMAC 是密钥凭证），任一不过拒装。 */
+    {
+        char path[MAX_PATH * 2] = "", sha[65] = "";
+        WideCharToMultiByte(CP_UTF8, 0, s_upd.part, -1, path, sizeof(path), NULL, NULL);
+        if (!util_sha256_file(path, sha, sizeof(sha)) || _stricmp(sha, s_upd.sha256) != 0 ||
+            !upd_verify_hmac(path, s_upd.hmac)) {
+            upd_result(s_upd.id, "failed", "生效前校验不符，文件已被改动", "");
+            LOG_WARN("lms: update part changed before apply, refuse to install");
+            upd_drop();
+            return;
+        }
+    }
     s_upd.applying = true;
 
     WCHAR self[MAX_PATH] = L"";
@@ -955,6 +1014,11 @@ typedef struct {
     int            img_h[LMS_MAX_MSG_IMG];
     int            img_got[LMS_MAX_MSG_IMG];
     int            total, got;
+    int            expect;       /* 下一个要组装的块序号（防重发错位拼接） */
+    unsigned       rtf_crc;      /* BEGIN 带的 RTF CRC32；has_crc/rtf_crc_ok 标记 */
+    bool           has_crc;
+    unsigned       img_crc[LMS_MAX_MSG_IMG];
+    bool           has_img_crc[LMS_MAX_MSG_IMG];
     char*          rtf;
     unsigned char* img[LMS_MAX_MSG_IMG];
     DWORD          at;
@@ -982,18 +1046,42 @@ static void rich_request(unsigned id, unsigned sess, int seq) {
     lms_msg_free(&m);
 }
 
-/* "1024,2048" → 长度表 */
+/* "1024,2048" → 长度表。数值超限饱和到 2e9 附近（必被上层 >MAX 拒绝）：
+   此前 v*10 无饱和，超长数字串触发有符号溢出（UB），还可能回绕成负数
+   绕过上层的上限检查。 */
 static int rich_parse_lens(const char* csv, int* out, int maxn) {
     int n = 0;
     const char* p = csv;
     while (*p && n < maxn) {
         while (*p == ',' || *p == ' ') p++;
         if (*p < '0' || *p > '9') break;
-        int v = 0;
-        while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
-        out[n++] = v;
+        long long v = 0;
+        while (*p >= '0' && *p <= '9') {
+            if (v < 200000000LL) v = v * 10 + (*p - '0');
+            p++;
+        }
+        out[n++] = (int)v;
     }
     return n;
+}
+
+/* "305419896,42" → CRC32 表。独立一支：CRC 是无符号 32 位，不能走上面的
+   int 表（超过 2^31 会回绕成负数）。同样饱和防溢出。 */
+static void rich_parse_crcs(const char* csv, unsigned* out, bool* has, int maxn) {
+    int n = 0;
+    const char* p = csv;
+    while (*p && n < maxn) {
+        while (*p == ',' || *p == ' ') p++;
+        if (*p < '0' || *p > '9') break;
+        unsigned long long v = 0;
+        while (*p >= '0' && *p <= '9') {
+            if (v < 4000000000ULL) v = v * 10 + (unsigned)(*p - '0');
+            p++;
+        }
+        out[n] = (unsigned)v;
+        has[n] = true;
+        n++;
+    }
 }
 
 static void rich_on_begin(const char* payload) {
@@ -1031,6 +1119,20 @@ static void rich_on_begin(const char* payload) {
     if (ws[0]) rich_parse_lens(ws, s_rich.img_w, LMS_MAX_MSG_IMG);
     if (hs[0]) rich_parse_lens(hs, s_rich.img_h, LMS_MAX_MSG_IMG);
 
+    /* 完整性校验：新教师端在 BEGIN 带 rtf_crc/img_crc；老教师端没有，
+       按 has_crc=false 跳过校验（降级），而不是拒绝整条。 */
+    s_rich.expect = 0;
+    {
+        char cs[32] = "";
+        if (lms_msg_get(payload, "rtf_crc", cs, sizeof(cs)) && cs[0]) {
+            s_rich.rtf_crc = (unsigned)strtoul(cs, NULL, 10);
+            s_rich.has_crc = true;
+        }
+        char ics[256] = "";
+        if (lms_msg_get(payload, "img_crc", ics, sizeof(ics)))
+            rich_parse_crcs(ics, s_rich.img_crc, s_rich.has_img_crc, LMS_MAX_MSG_IMG);
+    }
+
     if (rtf_len > 0) {
         s_rich.rtf = (char*)malloc((size_t)rtf_len + 1);
         if (!s_rich.rtf) { rich_drop(); return; }
@@ -1058,6 +1160,14 @@ static void rich_on_chunk(const char* payload) {
     if (seq < 0 || seq >= s_rich.total) return;
     if (idx < 0 || idx >= LMS_MAX_MSG_IMG) return;
 
+    /* 序号防重：教师端超时会重发上一块。只收期望的那块，重复块不落数据
+       直接回请求（ACK 期望值），乱序块同样纠偏。此前任何块都往当前位置
+       写，重发一次整条错位、长度还对得上，END 检不出来。 */
+    if (seq != s_rich.expect) {
+        rich_request(id, sess, s_rich.expect);
+        return;
+    }
+
     /* 16KB 原始数据 → 21.8KB base64，32KB 缓冲够用 */
     static char b64[40 * 1024];
     if (!lms_msg_get(payload, "data", b64, sizeof(b64)) || !b64[0]) return;
@@ -1081,7 +1191,8 @@ static void rich_on_chunk(const char* payload) {
     }
     free(raw);
     s_rich.got++;
-    rich_request(id, sess, seq + 1);
+    s_rich.expect++;
+    rich_request(id, sess, s_rich.expect);
 }
 
 static void rich_on_end(void) {
@@ -1098,6 +1209,38 @@ static void rich_on_end(void) {
             LOG_WARN("lms: rich %u/%u img %d incomplete", s_rich.session, s_rich.id, i);
             rich_drop();
             return;
+        }
+    }
+    /* CRC 比对（教师端发了才比）：长度对齐挡不住"内容错位长度对齐"。 */
+    if (s_rich.has_crc && s_rich.rtf &&
+        lms_rich_crc(s_rich.rtf, s_rich.rtf_len) != s_rich.rtf_crc) {
+        LOG_WARN("lms: rich %u/%u rtf crc mismatch, drop", s_rich.session, s_rich.id);
+        rich_drop();
+        return;
+    }
+    for (int i = 0; i < s_rich.img_n; i++) {
+        if (s_rich.has_img_crc[i] && s_rich.img[i] &&
+            lms_rich_crc(s_rich.img[i], s_rich.img_len[i]) != s_rich.img_crc[i]) {
+            LOG_WARN("lms: rich %u/%u img %d crc mismatch, drop", s_rich.session, s_rich.id, i);
+            rich_drop();
+            return;
+        }
+    }
+    /* 二次 sanitize：教师端发送前已过滤一遍，学生端再过滤是纵深防御——
+       伪造/被劫持的教师帧绕过发送侧过滤时，喂给 RichEdit 的仍是白名单内
+       的 RTF（\object/\pict 等整条拒绝，与发送侧同一语义）。 */
+    if (s_rich.rtf && s_rich.rtf_len > 0) {
+        char* clean = NULL;
+        int   clean_len = 0;
+        if (lms_rich_sanitize(s_rich.rtf, s_rich.rtf_len, &clean, &clean_len) != 0) {
+            LOG_WARN("lms: rich %u/%u rtf rejected by sanitize, drop", s_rich.session, s_rich.id);
+            rich_drop();
+            return;
+        }
+        if (clean) {
+            free(s_rich.rtf);
+            s_rich.rtf = clean;
+            s_rich.rtf_len = clean_len;
         }
     }
 
@@ -1141,16 +1284,22 @@ static void handle_power_req(const char* payload, bool shutdown) {
     if (delay < 0) delay = 0;
     if (delay > 10) delay = 10;
 
-    bool refuse = a.inCheckin;
+    /* 教师未通过密钥校验（或本机未配密钥）时同样拒绝，先回执再放弃执行 */
+    bool unauth = !a.teacher_ok;
+    bool refuse = a.inCheckin || unauth;
     lms_msg_t r;
     lms_msg_init(&r, shutdown ? LMS_T_SHUTDOWN_OS_ACK : LMS_T_REBOOT_OS_ACK);
     lms_msg_add_int(&r, "ok", refuse ? 0 : 1);
-    if (refuse) lms_msg_add(&r, "reason", shutdown ? "签到中，拒绝关机" : "签到中，拒绝重启");
+    if (unauth)
+        lms_msg_add(&r, "reason", "教师未通过密钥校验，拒绝执行");
+    else if (refuse)
+        lms_msg_add(&r, "reason", shutdown ? "签到中，拒绝关机" : "签到中，拒绝重启");
     send_msg(&r);
     lms_msg_free(&r);
 
     if (refuse) {
-        LOG_WARN("lms: os %s refused (checkin in progress)", shutdown ? "shutdown" : "reboot");
+        LOG_WARN("lms: os %s refused (%s)", shutdown ? "shutdown" : "reboot",
+                 unauth ? "teacher not authenticated" : "checkin in progress");
         return;
     }
     LOG_INFO("lms: os %s requested by teacher (delay %ds)", shutdown ? "shutdown" : "reboot", delay);
@@ -1159,12 +1308,62 @@ static void handle_power_req(const char* payload, bool shutdown) {
         PostMessage(a.hwnd, shutdown ? WM_LMS_SHUTDOWN : WM_LMS_REBOOT, (WPARAM)delay, 0);
 }
 
+/* HELLO_OK 处理：新教师端在回执里带 tnonce+tauth，验毕存 teacher_ok 并回
+   AUTH。tauth 是教师用共享密钥对双方随机数的 HMAC——验不过说明对端不是
+   真教师（或密钥不一致），立即断开。老教师端不带这两个字段时 teacher_ok
+   留假：普通消息照常收，更新/配置/守护/关机重启一律拒（双侧防守：就算
+   老教师端被利用发了这些帧，本机也不会执行）。 */
+static void handle_hello_ok(const char* payload) {
+    a.retryMs = AGENT_RETRY_MIN;
+    config_t snap;
+    copy_cfg(&snap);
+    char tnonce[33] = "", tauth[65] = "";
+    lms_msg_get(payload, "tnonce", tnonce, sizeof(tnonce));
+    lms_msg_get(payload, "tauth", tauth, sizeof(tauth));
+
+    if (!snap.link.token[0]) {
+        LOG_INFO("lms: connected to teacher, identity %s / %s (no shared token, high-risk cmds refused)",
+                 a.myHost, a.myIp);
+        return;
+    }
+    if (!tnonce[0] || !tauth[0] || !a.nonce1[0]) {
+        LOG_WARN("lms: teacher did not authenticate (legacy teacher?); high-risk commands refused");
+        return;
+    }
+    unsigned char key[32];
+    char expect[65] = "", macdata[80];
+    if (!lms_derive_key(snap.link.token, LMS_AUTH_LABEL, key)) return;
+    _snprintf(macdata, sizeof(macdata), "T%s%s", a.nonce1, tnonce);
+    macdata[sizeof(macdata) - 1] = '\0';
+    if (!lms_hmac_hex(key, macdata, expect, sizeof(expect)) ||
+        _stricmp(expect, tauth) != 0) {
+        LOG_WARN("lms: teacher tauth verify failed; disconnecting (possible fake teacher)");
+        disconnect("teacher auth failed");
+        a.nextRetry = GetTickCount() + 15000;
+        return;
+    }
+    util_utf8_copy(a.nonce2, sizeof(a.nonce2), tnonce);
+    a.teacher_ok = true;
+
+    /* 回 AUTH 证明学生身份：教师验毕才把这条连接标记 authed */
+    char sauth[65] = "";
+    _snprintf(macdata, sizeof(macdata), "S%s%s", a.nonce1, tnonce);
+    macdata[sizeof(macdata) - 1] = '\0';
+    if (lms_hmac_hex(key, macdata, sauth, sizeof(sauth)) && sauth[0]) {
+        lms_msg_t m;
+        lms_msg_init(&m, LMS_T_AUTH);
+        lms_msg_add(&m, "sauth", sauth);
+        send_msg(&m);
+        lms_msg_free(&m);
+    }
+    LOG_INFO("lms: connected and authenticated, identity %s / %s", a.myHost, a.myIp);
+}
+
 static void dispatch(const char* payload) {
     const char* type = lms_msg_type(payload);
 
     if (strcmp(type, LMS_T_HELLO_OK) == 0) {
-        a.retryMs = AGENT_RETRY_MIN;
-        LOG_INFO("lms: connected to teacher, identity %s / %s", a.myHost, a.myIp);
+        handle_hello_ok(payload);
         return;
     }
     if (strcmp(type, LMS_T_HELLO_ERR) == 0) {
@@ -1226,12 +1425,15 @@ static void dispatch(const char* payload) {
         post_simple(LMS_UI_MSG_CLEAR, payload);
         return;
     }
-    if (strcmp(type, LMS_T_CFG_SET) == 0) {
-        post_simple(LMS_UI_CFG_SET, payload);
-        return;
-    }
-    if (strcmp(type, LMS_T_GUARD_SET) == 0) {
-        post_simple(LMS_UI_GUARD_SET, payload);
+    if (strcmp(type, LMS_T_CFG_SET) == 0 || strcmp(type, LMS_T_GUARD_SET) == 0) {
+        /* 配置与守护都是高危下发（改服务器/网络锁/进程名单）：
+           教师未验毕（老教师/空密钥/伪造）直接丢弃，不回执——回执会让
+           对端以为已生效。普通消息不受此限。 */
+        if (!a.teacher_ok) {
+            LOG_WARN("lms: %s refused (teacher not authenticated)", type);
+            return;
+        }
+        post_simple(strcmp(type, LMS_T_CFG_SET) == 0 ? LMS_UI_CFG_SET : LMS_UI_GUARD_SET, payload);
         return;
     }
     if (strcmp(type, LMS_T_CHECKIN_START) == 0) {
@@ -1336,8 +1538,25 @@ static bool try_connect(void) {
     lms_buf_clear(&a.out);
     LeaveCriticalSection(&a.cs);
 
+    /* 挑战随机数：新教师端据此发 tauth，学生据此算 AUTH 应答，双方互证后
+       高危指令才放行。生成失败则 nonce 留空，退回纯明文 token 路径
+       （对新教师等于未授权连接，只收低危消息）。 */
+    a.nonce1[0] = a.nonce2[0] = '\0';
+    a.teacher_ok = false;
+    {
+        unsigned char rb[16];
+        if (util_random_bytes(rb, sizeof(rb)))
+            lms_hex_encode(rb, (int)sizeof(rb), a.nonce1);
+        else
+            LOG_WARN("lms: nonce generation failed, falling back to plaintext token");
+    }
+
     lms_msg_t m;
     lms_msg_init(&m, LMS_T_HELLO);
+    if (a.nonce1[0]) lms_msg_add(&m, "nonce", a.nonce1);
+    /* token 明文仍发：兼容不支持挑战应答的老教师端（过渡期）。新教师端看到
+       nonce 时忽略明文走 HMAC 路径。风险是同网段嗅探可得明文 token——两端
+       都升级到 hmac1 后可在下一版去掉这行（见 README 通信节）。 */
     lms_msg_add(&m, "token", snap.link.token);
     if (!snap.link.token[0] && a.retryMs == AGENT_RETRY_MIN)
         LOG_WARN("lms: no shared token set; a rogue teacher would be trusted");
@@ -1358,7 +1577,7 @@ static bool try_connect(void) {
     if (a.myMac[0]) lms_msg_add(&m, "mac", a.myMac);
     /* 能力声明：教师端据此判断能否保证撤回生效（老学生端不发这个字段） */
     lms_msg_add(&m, "cap", LMS_CAP_RECALL "," LMS_CAP_UPDATE "," LMS_CAP_REBOOT_OS
-                "," LMS_CAP_SHUTDOWN_OS "," LMS_CAP_RICHMSG);
+                "," LMS_CAP_SHUTDOWN_OS "," LMS_CAP_RICHMSG "," LMS_CAP_HMAC);
     /* 进程启动时刻 + 本次开机时刻（unix 秒）：教师端判"整机重启完成"用。
        只看"断线又上线"会把网络抖动当成重启成功；只看进程启动时刻，
        客户端崩溃被看门狗拉回来也会被当成重启。两个都变才算真重启。 */
@@ -1403,11 +1622,17 @@ static DWORD WINAPI agent_thread(LPVOID param) {
         }
 
         if (!a.connected) {
-            if (GetTickCount() >= a.nextRetry) try_connect();
+            /* 无符号减法比较：nextRetry 是 GetTickCount()+backoff，
+               直接 >= 在 49.7 天回绕后恒假、永不重连。用差值判到期。 */
+            if ((int)(GetTickCount() - a.nextRetry) >= 0) try_connect();
             else Sleep(100);
             continue;
         }
 
+        if (a.s == INVALID_SOCKET || a.s >= FD_SETSIZE) {
+            disconnect("socket >= FD_SETSIZE");
+            continue;
+        }
         fd_set rf;
         FD_ZERO(&rf);
         FD_SET(a.s, &rf);
@@ -1504,7 +1729,15 @@ void lms_agent_start(HWND hwnd, config_t* cfg, task_state_t* state,
 void lms_agent_stop(void) {
     if (!a.th) return;
     InterlockedExchange(&a.stop, 1);
-    WaitForSingleObject(a.th, 5000);
+    DWORD w = WaitForSingleObject(a.th, 5000);
+    if (w != WAIT_OBJECT_0) {
+        /* 线程没在期限内退出（可能卡在连接的 select 里）。此时释放 buf/关
+           socket 会与线程用着的资源竞态。进程正在退出收尾：这里只孤立线程
+           与句柄，不碰它可能正在用的缓冲，靠进程退出由 OS 回收。 */
+        LOG_WARN("lms: agent thread did not stop within 5s, detaching to avoid use-after-free");
+        a.th = NULL;
+        return;
+    }
     CloseHandle(a.th);
     a.th = NULL;
 

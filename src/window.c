@@ -58,6 +58,7 @@ static HFONT         s_hFont = NULL;
 #define ONCE_RESULT_MAX_TRIES 100
 #define WM_SVC_DONE  (WM_APP + 101)
 #define WM_STARTUP_DONE (WM_APP + 103)
+#define WM_SVC_STATE (WM_APP + 104)   /* 后台查询回来的服务状态（M13） */
 
 /* 开机自启动的增删在后台线程里做。
    过去它直接跑在 UI 线程上：startup_set(true/false) 内部要串行调
@@ -114,6 +115,12 @@ static void refresh_status(HWND hwnd);
 
 typedef enum { SVC_OP_INSTALL = 1, SVC_OP_UNINSTALL, SVC_OP_START, SVC_OP_STOP } svc_op_t;
 typedef struct { HWND hwnd; svc_op_t op; DWORD result; DWORD err; } svc_job_t;
+
+/* 后台状态查询的载荷：SCM 状态 + 自启状态都在工作线程算好，UI 线程只落控件。
+   此前每秒在 UI 线程调 OpenSCManager/QueryServiceStatus（+首次 autostart 的
+   schtasks 探测），SCM 繁忙时界面会卡数秒。 */
+typedef struct { HWND hwnd; svc_state_t state; BOOL autoOn; } svc_state_job_t;
+static volatile LONG s_svcQueryBusy = 0;
 
 static void ensure_font(HWND hwnd) {
     if (s_hFont) return;
@@ -972,9 +979,36 @@ static void watchdog_maybe_start_service(void) {
     else LOG_DEBUG("watchdog: CreateThread failed err=%lu", GetLastError());
 }
 
+/* 工作线程：查 SCM + 自启状态，结果 PostMessage 回 UI。本函数在 UI 定时器
+   里只负责“发起”，已在途就跳过本轮（下一秒还有机会）。 */
+static DWORD WINAPI svc_query_thread(LPVOID param) {
+    svc_state_job_t* job = (svc_state_job_t*)param;
+    job->state  = service_query_state();
+    job->autoOn = startup_is_enabled() ? TRUE : FALSE;
+    PostMessageW(job->hwnd, WM_SVC_STATE, 0, (LPARAM)job);
+    return 0;
+}
+
+/* 发起一次异步状态查询（启停操作中或查询在途时直接返回）。原先它是同步
+   的、由 1 秒定时器在 UI 线程直接调 SCM，慢时界面假死数秒。 */
 static void refresh_service_status(HWND hwnd) {
     if (InterlockedCompareExchange(&s_svcBusy, 0, 0)) return; // 操作进行中不刷
-    svc_state_t st = service_query_state();
+    if (InterlockedCompareExchange(&s_svcQueryBusy, 1, 0) != 0) return; // 已有查询在途
+    svc_state_job_t* job = (svc_state_job_t*)calloc(1, sizeof(*job));
+    if (!job) { InterlockedExchange(&s_svcQueryBusy, 0); return; }
+    job->hwnd = hwnd;
+    HANDLE th = CreateThread(NULL, 0, svc_query_thread, job, 0, NULL);
+    if (!th) { free(job); InterlockedExchange(&s_svcQueryBusy, 0); }
+    else CloseHandle(th);
+}
+
+/* 查询结果回到 UI 线程后的应用（原 refresh 的控件部分）。 */
+static void apply_svc_state(HWND hwnd, svc_state_job_t* job) {
+    svc_state_t st = job->state;
+    /* 预计算的自启状态直接进缓存：下方 autostart_cached() 命中它，不再碰 schtasks */
+    s_autoOn = job->autoOn;
+    s_autoTick = GetTickCount();
+    s_autoValid = TRUE;
     /* 看门狗挂在这里：状态已经查出来了，不增加额外 SCM 开销。
        操作进行中（s_svcBusy）时上面已直接返回，不会和用户点的启停打架。 */
     if (st == SVC_STOPPED) watchdog_maybe_start_service();
@@ -989,7 +1023,9 @@ static void refresh_service_status(HWND hwnd) {
         wcscpy(hint, L"GUI 与服务同时运行会重复校时，建议退出 GUI。");
     } else if (st == SVC_STOPPED) {
         wcscpy(w, L"服务状态：已安装（已停止）");
-        wcscpy(hint, L"可点击“启动服务”恢复自动校时。");
+        /* SCM 失败恢复只自动重启 3 次；若不是本人点的停止而是被反复强杀，
+           它会一直躺平。文案明示这种情形，避免误以为“过会儿自己会好”。 */
+        wcscpy(hint, L"可点“启动服务”恢复。若非本人停止（被反复强杀），SCM 自动重启只试 3 次，请以管理员身份运行处理。");
     } else if (st == SVC_START_PENDING) {
         wcscpy(w, L"服务状态：正在启动…");
     } else if (st == SVC_STOP_PENDING) {
@@ -1812,6 +1848,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
             svc_op_t op = (svc_op_t)wp;
             svc_job_t* job = (svc_job_t*)lp;
             on_svc_done(hwnd, op, job);
+            return 0;
+        }
+        case WM_SVC_STATE: {
+            svc_state_job_t* job = (svc_state_job_t*)lp;
+            InterlockedExchange(&s_svcQueryBusy, 0);
+            if (job) { apply_svc_state(hwnd, job); free(job); }
             return 0;
         }
         case WM_LMS_NOTIFY:

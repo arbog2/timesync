@@ -455,12 +455,21 @@ static void xr_free_all(char** cells) {
 }
 
 static void parse_ref(const char* ref, int* row, int* col) {
-    int c = 0, r = 0;
+    /* 饱和累积：ref 来自不可信 xlsx，超长列字母/行号会让 c*26、r*10 溢出
+       int（UB）。超过合理上限（列 100 万、行 1 亿）后停累加只吃字符，
+       结果仍是"远超表范围"被上层拒绝，语义不变。 */
+    long long c = 0, r = 0;
     const char* p = ref;
-    while (*p >= 'A' && *p <= 'Z') { c = c * 26 + (*p - 'A' + 1); p++; }
-    while (*p >= '0' && *p <= '9') { r = r * 10 + (*p - '0'); p++; }
-    *row = r;
-    *col = c - 1;
+    while (*p >= 'A' && *p <= 'Z') {
+        if (c < 1000000LL) c = c * 26 + (*p - 'A' + 1);
+        p++;
+    }
+    while (*p >= '0' && *p <= '9') {
+        if (r < 100000000LL) r = r * 10 + (*p - '0');
+        p++;
+    }
+    *row = (int)r;
+    *col = (int)c - 1;
 }
 
 static void cell_store(sheet_t* sh, int r, int c, const char* type, int style,

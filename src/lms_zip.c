@@ -28,8 +28,15 @@ bool lms_zip_open(const char* path, lms_zip_t* z, char* err, int errcap) {
     z->size = 0;
     if (!path || !path[0]) return false;
 
-    FILE* f = fopen(path, "rb");
-    if (!f) {
+    /* 路径按 UTF-8 转宽后打开：窄 fopen 在中文用户名/目录路径（ACP 表达不了
+       的字符）下会直接打不开，与项目“内部 UTF-8、W 边界转换”的约定一致。 */
+    WCHAR wpath[MAX_PATH * 2] = L"";
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH * 2) <= 0) {
+        if (err) _snprintf(err, errcap, "路径无效");
+        return false;
+    }
+    FILE* f = NULL;
+    if (_wfopen_s(&f, wpath, L"rb") != 0 || !f) {
         if (err) _snprintf(err, errcap, "打不开文件");
         return false;
     }

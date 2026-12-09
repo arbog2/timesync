@@ -2790,7 +2790,11 @@ static void send_message(bool all) {
         int rtfLen = 0;
         char err[192] = "";
         if (lms_teachrich_export(s_msgBody, &rtf, &rtfLen, err, sizeof(err)) != 0) {
-            MessageBoxW(s_hwnd, err[0] ? err : L"消息内容不能为空。",
+            /* err 是 UTF-8 窄串，直接传 MessageBoxW 会把字节流当宽字符读
+               （中文乱码且可能读穿）。必须先转宽再弹（此前编译告警 C4133）。 */
+            WCHAR werr[256] = L"";
+            u2w(err, werr, (int)(sizeof(werr) / sizeof(werr[0])));
+            MessageBoxW(s_hwnd, err[0] ? werr : L"消息内容不能为空。",
                         L"提示", MB_ICONINFORMATION);
             free(rtf);
             return;

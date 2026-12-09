@@ -8,66 +8,89 @@
 /* config_save 与 config_save_w 原本各自复制了一份完整的 fprintf 序列，
    加一个配置段就要改两处、漏一处就会"存了但读不回来"。这里收敛成一个
    writer，两个入口只在打开方式和路径处理上不同。 */
+
+/* 写回带引号字段（server/token/log_file/keep 路径/watermark 文本等）前清洗：
+   值里若含双引号或换行（用户在手改文本/GUI 文本框里输的），直接写出会破坏
+   INI 语法（读回截断或串到下一键）。双引号换成单引号、换行删除，合法值无感。 */
+static void ini_clean(char* s) {
+    if (!s) return;
+    for (; *s; s++) {
+        if (*s == 34) *s = 39;   /* 双引号 -> 单引号(39)，见函数头注释 */
+        else if (*s == 10 || *s == 13) *s = ' ';   /* LF/CR -> 空格 */
+    }
+}
+static void clean_config_strings(config_t* w) {
+    ini_clean(w->server);
+    ini_clean(w->log_file);
+    ini_clean(w->watermark_text);
+    ini_clean(w->link.host);
+    ini_clean(w->link.token);
+    for (int i = 0; i < 16; i++) ini_clean(w->guard.keep[i]);
+    for (int i = 0; i < 32; i++) ini_clean(w->guard.block[i]);
+}
+
 static void write_config_body(FILE* f, const config_t* c, const char* genLine) {
+    config_t w = *c;
+    clean_config_strings(&w);
     const char* levelStr = "info";
-    if (c->log_level == LOG_LEVEL_DEBUG) levelStr = "debug";
-    else if (c->log_level == LOG_LEVEL_WARN) levelStr = "warn";
-    else if (c->log_level == LOG_LEVEL_ERROR) levelStr = "error";
+    if (w.log_level == LOG_LEVEL_DEBUG) levelStr = "debug";
+    else if (w.log_level == LOG_LEVEL_WARN) levelStr = "warn";
+    else if (w.log_level == LOG_LEVEL_ERROR) levelStr = "error";
 
     fprintf(f, "; LAN Time Sync configuration\n");
     fprintf(f, "%s\n", genLine);
     fprintf(f, "\n[server]\n");
-    fprintf(f, "address = \"%s\"\n", c->server);
-    fprintf(f, "port = %d\n", c->port);
+    fprintf(f, "address = \"%s\"\n", w.server);
+    fprintf(f, "port = %d\n", w.port);
     fprintf(f, "\n[sync]\n");
-    fprintf(f, "interval_minutes = %d\n", c->interval_minutes);
-    fprintf(f, "retry_seconds = %d\n", c->retry_seconds);
-    fprintf(f, "timeout_ms = %d\n", c->timeout_ms);
-    fprintf(f, "max_offset_ms = %d\n", c->max_offset_ms);
-    fprintf(f, "min_offset_ms = %d\n", c->min_offset_ms);
-    fprintf(f, "force_enabled = %s\n", c->force_enabled ? "true" : "false");
-    fprintf(f, "force_flag = %s\n", c->force_flag ? "true" : "false");
-    fprintf(f, "sync_on_start = %s\n", c->sync_on_start ? "true" : "false");
-    fprintf(f, "allow_large_offset = %s\n", c->allow_large_offset ? "true" : "false");
+    fprintf(f, "interval_minutes = %d\n", w.interval_minutes);
+    fprintf(f, "retry_seconds = %d\n", w.retry_seconds);
+    fprintf(f, "timeout_ms = %d\n", w.timeout_ms);
+    fprintf(f, "max_offset_ms = %d\n", w.max_offset_ms);
+    fprintf(f, "min_offset_ms = %d\n", w.min_offset_ms);
+    fprintf(f, "force_enabled = %s\n", w.force_enabled ? "true" : "false");
+    fprintf(f, "force_flag = %s\n", w.force_flag ? "true" : "false");
+    fprintf(f, "sync_on_start = %s\n", w.sync_on_start ? "true" : "false");
+    fprintf(f, "allow_large_offset = %s\n", w.allow_large_offset ? "true" : "false");
     fprintf(f, "\n[service]\n");
-    fprintf(f, "enabled = %s\n", c->service_enabled ? "true" : "false");
+    fprintf(f, "enabled = %s\n", w.service_enabled ? "true" : "false");
     fprintf(f, "\n[log]\n");
-    fprintf(f, "file_enabled = %s\n", c->log_enabled ? "true" : "false");
-    fprintf(f, "file_path = \"%s\"\n", c->log_file);
+    fprintf(f, "file_enabled = %s\n", w.log_enabled ? "true" : "false");
+    fprintf(f, "file_path = \"%s\"\n", w.log_file);
     fprintf(f, "level = \"%s\"\n", levelStr);
     fprintf(f, "\n[watermark]\n");
-    fprintf(f, "enabled = %s\n", c->watermark_enabled ? "true" : "false");
-    fprintf(f, "text = \"%s\"\n", c->watermark_text);
-    fprintf(f, "size = %d\n", c->watermark_size);
-    fprintf(f, "opacity = %d\n", c->watermark_opacity);
-    fprintf(f, "background = %d\n", c->watermark_background);
-    fprintf(f, "layer = \"%s\"\n", c->watermark_on_top ? "top" : "desktop");
+    fprintf(f, "enabled = %s\n", w.watermark_enabled ? "true" : "false");
+    fprintf(f, "text = \"%s\"\n", w.watermark_text);
+    fprintf(f, "size = %d\n", w.watermark_size);
+    fprintf(f, "opacity = %d\n", w.watermark_opacity);
+    fprintf(f, "background = %d\n", w.watermark_background);
+    fprintf(f, "layer = \"%s\"\n", w.watermark_on_top ? "top" : "desktop");
     fprintf(f, "\n[netlock]\n");
-    fprintf(f, "enabled = %s\n", c->netlock_enabled ? "true" : "false");
-    fprintf(f, "block_ui = %s\n", c->netlock_block_ui ? "true" : "false");
-    fprintf(f, "hide_settings = %s\n", c->netlock_hide_settings ? "true" : "false");
-    fprintf(f, "reenable_adapter = %s\n", c->netlock_reenable ? "true" : "false");
-    fprintf(f, "restore_config = %s\n", c->netlock_restore_cfg ? "true" : "false");
+    fprintf(f, "enabled = %s\n", w.netlock_enabled ? "true" : "false");
+    fprintf(f, "block_ui = %s\n", w.netlock_block_ui ? "true" : "false");
+    fprintf(f, "hide_settings = %s\n", w.netlock_hide_settings ? "true" : "false");
+    fprintf(f, "reenable_adapter = %s\n", w.netlock_reenable ? "true" : "false");
+    fprintf(f, "restore_config = %s\n", w.netlock_restore_cfg ? "true" : "false");
 
     /* 机房管理：这三段必须写进这里，否则 GUI 每次「应用并保存」都会
        用一份不含它们的文件覆盖回去——角色、教师机地址、守护名单全丢。 */
     fprintf(f, "\n[role]\n");
-    fprintf(f, "mode = %s\n", c->role == ROLE_TEACHER ? "teacher" : "student");
+    fprintf(f, "mode = %s\n", w.role == ROLE_TEACHER ? "teacher" : "student");
     fprintf(f, "\n[link]\n");
-    fprintf(f, "teacher = \"%s\"\n", c->link.host);
-    fprintf(f, "port = %d\n", c->link.port);
-    fprintf(f, "token = \"%s\"\n", c->link.token);
-    fprintf(f, "heartbeat = %d\n", c->link.hb_sec);
+    fprintf(f, "teacher = \"%s\"\n", w.link.host);
+    fprintf(f, "port = %d\n", w.link.port);
+    fprintf(f, "token = \"%s\"\n", w.link.token);
+    fprintf(f, "heartbeat = %d\n", w.link.hb_sec);
     fprintf(f, "\n[guard]\n");
-    fprintf(f, "enabled = %s\n", c->guard.enabled ? "true" : "false");
-    fprintf(f, "interval_ms = %d\n", c->guard.interval_ms);
-    for (int i = 0; i < c->guard.keep_n && i < 16; i++) {
-        if (c->guard.keep[i][0])
-            fprintf(f, "keep%d = \"%s\"\n", i + 1, c->guard.keep[i]);
+    fprintf(f, "enabled = %s\n", w.guard.enabled ? "true" : "false");
+    fprintf(f, "interval_ms = %d\n", w.guard.interval_ms);
+    for (int i = 0; i < w.guard.keep_n && i < 16; i++) {
+        if (w.guard.keep[i][0])
+            fprintf(f, "keep%d = \"%s\"\n", i + 1, w.guard.keep[i]);
     }
-    for (int i = 0; i < c->guard.block_n && i < 32; i++) {
-        if (c->guard.block[i][0])
-            fprintf(f, "block%d = \"%s\"\n", i + 1, c->guard.block[i]);
+    for (int i = 0; i < w.guard.block_n && i < 32; i++) {
+        if (w.guard.block[i][0])
+            fprintf(f, "block%d = \"%s\"\n", i + 1, w.guard.block[i]);
     }
 }
 
@@ -97,15 +120,10 @@ bool config_save(const config_t* c, const char* path) {
     write_config_body(f, c, gen);
     fclose(f);
 
-    // 原子替换
-    // 先尝试 MoveFileEx 覆盖
+    /* 原子替换：只用 MoveFileEx(REPLACE_EXISTING)。此前失败回退是先删目标
+       再移动——移动再失败就只剩 .tmp，原配置丢失且不原子。失败时保留 .tmp
+       并返回 false，由上层提示用户，不动原文件。 */
     if (MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) return true;
-    // 回退：删除原文件再移动
-    DeleteFileA(path);
-    if (MoveFileA(tmp, path)) return true;
-    // 最后尝试直接重命名
-    remove(path);
-    if (rename(tmp, path)==0) return true;
     return false;
 }
 
@@ -135,8 +153,7 @@ bool config_save_w(const config_t* c, const WCHAR* wpath) {
     write_config_body(f, c, "; generated by GUI (temp file)");
     fclose(f);
 
+    /* 同上：不再先删目标再移动的回退（失败就丢原文件）。 */
     if (MoveFileExW(tmp, wpath, MOVEFILE_REPLACE_EXISTING)) return true;
-    DeleteFileW(wpath);
-    if (MoveFileW(tmp, wpath)) return true;
     return false;
 }

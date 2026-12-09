@@ -74,6 +74,9 @@ typedef struct {
     bool   used;
     bool   online;
     bool   identified;
+    bool   authed;          /* AUTH 应答验毕：可下发更新/配置/守护/关机重启等高危指令 */
+    char   nonce1[33];      /* 学生端 HELLO 给的挑战随机数（hex） */
+    char   nonce2[33];      /* 教师端 HELLO_OK 给的随机数（hex），验 AUTH 时拼接用 */
     bool   kick;            /* 请求网络线程关闭：UI 线程不直接 closesocket */
 
     char   ip[46];
@@ -286,7 +289,12 @@ static void peer_enqueue(lms_peer_t* p, const char* payload, int len) {
             p->online = false;
             p->kick = true;
         } else if (p->out.len > 256 * 1024) {
-            lms_buf_clear(&p->out);
+            /* 对端明显不再消费：与其把整队列（含刚入队的帧）无声清空，
+               不如踢线让学生端重连走补发路径（配置/守护/消息都有补发），
+               且至少留一条日志知道发生过积压。此前是静默 clear。 */
+            LOG_WARN("lms-teacher: tx queue over 256KB for %s, kicking", p->ip);
+            p->online = false;
+            p->kick = true;
         }
     }
     LeaveCriticalSection(&t.cs);
@@ -301,6 +309,8 @@ static void peer_close(lms_peer_t* p, const char* why) {
         LOG_INFO("lms-teacher: %s offline (%s)", p->ip, why ? why : "");
     p->online = false;
     p->identified = false;
+    p->authed = false;
+    p->nonce1[0] = p->nonce2[0] = '\0';
     p->kick = false;
     lms_buf_clear(&p->in);
     lms_buf_clear(&p->out);
@@ -416,6 +426,8 @@ static void send_checkin_result(lms_peer_t* p, bool ok, const char* msg) {
 
 /* 定义在下面的"发送记录/撤回"一节，HELLO 补发要用 */
 static void resend_recalls_locked(lms_peer_t* p);
+/* 断线期间的配置/守护补发：HELLO 时（未 authed 则跳过）与 AUTH 验毕时各调一次 */
+static void resend_cfg_guard_locked(lms_peer_t* p);
 /* 常驻消息的补发也走记录表 */
 static lms_msg_rec_t* rec_last_pin_locked(void);
 /* 最近一条普通消息（跳过常驻），断线补发用 */
@@ -438,7 +450,20 @@ static void handle_hello(lms_peer_t* p, const char* payload) {
     char token[64] = "";
     lms_msg_get(payload, "token", token, sizeof(token));
 
-    if (t.cfg->link.token[0] && strcmp(token, t.cfg->link.token) != 0) {
+    /* 挑战应答：新学生端在 HELLO 里带 nonce 并声明 hmac1 能力，此时不再走
+       明文 token 比对——教师回 nonce2 与 tauth（HMAC 证明教师身份），学生
+       再回 AUTH 证明自己（见 handle_auth）。验毕前 authed=false，高危指令
+       一律不下发。老学生端（无 nonce）保持明文 token 兼容路径，但永远拿
+       不到 authed，更新/关机/配置对其不可用，UI 侧显示“未授权”。 */
+    char h_nonce1[33] = "";
+    lms_msg_get(payload, "nonce", h_nonce1, sizeof(h_nonce1));
+    char h_cap0[96] = "";
+    lms_msg_get(payload, "cap", h_cap0, sizeof(h_cap0));
+    bool use_hmac = t.cfg->link.token[0] && strlen(h_nonce1) == 32 &&
+                    strstr(h_cap0, LMS_CAP_HMAC) != NULL;
+    char tnonce_hex[33] = "", tauth_hex[65] = "";
+
+    if (t.cfg->link.token[0] && !use_hmac && strcmp(token, t.cfg->link.token) != 0) {
         lms_msg_t m;
         lms_msg_init(&m, LMS_T_HELLO_ERR);
         lms_msg_add(&m, "reason", "密钥不匹配");
@@ -450,27 +475,62 @@ static void handle_hello(lms_peer_t* p, const char* payload) {
         return;
     }
 
-    lms_msg_get(payload, "host", p->host, sizeof(p->host));
-    lms_msg_get(payload, "user", p->user, sizeof(p->user));
-    lms_msg_get(payload, "ips", p->ips, sizeof(p->ips));
+    /* 身份字段先解析进栈变量，持锁后一次性发布：UI 线程会在锁内快照读这些
+       字段，锁外逐字段写会让它读到新旧混合的 UTF-8（本文件其他路径均守此约）。 */
+    char h_host[64] = "", h_user[64] = "", h_ips[256] = "", h_caps[96] = "",
+         h_build[32] = "", h_arch[8] = "", h_mac[LMS_MAC_STR_LEN] = "";
+    lms_msg_get(payload, "host", h_host, sizeof(h_host));
+    lms_msg_get(payload, "user", h_user, sizeof(h_user));
+    lms_msg_get(payload, "ips", h_ips, sizeof(h_ips));
     /* 能力声明（逗号分隔）。老学生端没有这个字段，撤回时按"可能不支持"处理。 */
-    lms_msg_get(payload, "cap", p->caps, sizeof(p->caps));
+    lms_msg_get(payload, "cap", h_caps, sizeof(h_caps));
     /* 文件版本与架构：更新包按这两项匹配。老学生端不带，留空即视为不支持更新。 */
-    lms_msg_get(payload, "build", p->build, sizeof(p->build));
-    lms_msg_get(payload, "arch", p->arch, sizeof(p->arch));
+    lms_msg_get(payload, "build", h_build, sizeof(h_build));
+    lms_msg_get(payload, "arch", h_arch, sizeof(h_arch));
     /* 网卡 MAC：发 WoL 魔术包、以及 DHCP 换 IP 后认回同一台机器。
        老学生端没有这个字段，留空——那种机器的 MAC 只能靠 ARP 表补。 */
-    lms_msg_get(payload, "mac", p->mac, sizeof(p->mac));
+    lms_msg_get(payload, "mac", h_mac, sizeof(h_mac));
     /* 进程启动时刻 + 本次开机时刻（unix 秒）。老学生端不带，按 0 处理——
        没有它就没法区分"整机重启"和"只是断线重连/客户端被拉回"。 */
-    p->boot = lms_msg_get_int(payload, "boot", 0);
-    p->sysboot = lms_msg_get_int(payload, "sysboot", 0);
-    if (!p->build[0]) util_utf8_copy(p->build, sizeof(p->build), "0.0.0.0");
-    p->offset_ms = lms_msg_get_int(payload, "offset", 0);
-    p->identified = true;
-    p->last_rx = GetTickCount();
+    int    h_boot     = lms_msg_get_int(payload, "boot", 0);
+    int    h_sysboot  = lms_msg_get_int(payload, "sysboot", 0);
+    int    h_offset   = lms_msg_get_int(payload, "offset", 0);
+    if (!h_build[0]) util_utf8_copy(h_build, sizeof(h_build), "0.0.0.0");
 
     EnterCriticalSection(&t.cs);
+    util_utf8_copy(p->nonce1, sizeof(p->nonce1), h_nonce1);
+    p->authed = false;
+    p->nonce2[0] = '\0';
+    if (use_hmac) {
+        /* 教师随机数 + 对学生的证明：tauth = HMAC(派生密钥, "T"+nonce1+nonce2)。
+           派生与计算都在锁内：只读 t.cfg 的 token 一次短字符串。 */
+        unsigned char rb[16];
+        if (util_random_bytes(rb, sizeof(rb))) {
+            lms_hex_encode(rb, (int)sizeof(rb), tnonce_hex);
+            util_utf8_copy(p->nonce2, sizeof(p->nonce2), tnonce_hex);
+            unsigned char key[32];
+            if (lms_derive_key(t.cfg->link.token, LMS_AUTH_LABEL, key)) {
+                char macdata[80];
+                _snprintf(macdata, sizeof(macdata), "T%s%s", h_nonce1, tnonce_hex);
+                macdata[sizeof(macdata) - 1] = '\0';
+                lms_hmac_hex(key, macdata, tauth_hex, sizeof(tauth_hex));
+            }
+        }
+        if (!tnonce_hex[0]) use_hmac = false;   /* 取随机失败：不发 tauth，按未授权连接处理 */
+    }
+    util_utf8_copy(p->host, sizeof(p->host), h_host);
+    util_utf8_copy(p->user, sizeof(p->user), h_user);
+    util_utf8_copy(p->ips, sizeof(p->ips), h_ips);
+    util_utf8_copy(p->caps, sizeof(p->caps), h_caps);
+    util_utf8_copy(p->build, sizeof(p->build), h_build);
+    util_utf8_copy(p->arch, sizeof(p->arch), h_arch);
+    util_utf8_copy(p->mac, sizeof(p->mac), h_mac);
+    p->boot = h_boot;
+    p->sysboot = h_sysboot;
+    p->offset_ms = h_offset;
+    p->identified = true;
+    p->last_rx = GetTickCount();
+    t.ver++;
 
     /* 同 IP、同机器名的另一条在线连接 = 这台机器重连后留下的旧连接。
        把旧连接上的签到/消息状态接过来再关掉它：断线重连不能把"已签到"弄丢。 */
@@ -641,6 +701,10 @@ static void handle_hello(lms_peer_t* p, const char* payload) {
     lms_msg_init(&ok, LMS_T_HELLO_OK);
     lms_msg_add(&ok, "tver", LMS_VER);
     lms_msg_add_int(&ok, "time", (long long)time(NULL));
+    if (use_hmac && tnonce_hex[0]) {
+        lms_msg_add(&ok, "tnonce", tnonce_hex);
+        lms_msg_add(&ok, "tauth", tauth_hex);
+    }
     peer_enqueue(p, ok.b.p, ok.b.len);
     lms_msg_free(&ok);
 
@@ -719,17 +783,8 @@ static void handle_hello(lms_peer_t* p, const char* payload) {
 
     /* 断线期间有撤回没送到的：补一次 CLEAR，别让旧卡片一直挂着 */
     resend_recalls_locked(p);
-    /* 断线期间下发的配置/守护补发 */
-    if (t.cfg_all && t.cfg_len > 0 && GetTickCount() - t.cfg_at < 600000) {
-        peer_enqueue(p, t.cfg_payload, t.cfg_len);
-        p->cfg_state = 1;
-        strcpy(p->cfg_info, "等待确认");
-    }
-    if (t.guard_all && t.guard_len > 0 && GetTickCount() - t.guard_at < 600000) {
-        peer_enqueue(p, t.guard_payload, t.guard_len);
-        p->guard_state = 1;
-        strcpy(p->guard_info, "等待确认");
-    }
+    /* 断线期间下发的配置/守护补发：未 authed 时跳过，AUTH 验毕后还会补一次 */
+    resend_cfg_guard_locked(p);
     /* 签到进行中重连：直接重新锁屏 */
     if (t.attend_active && p->in_roster && strcmp(p->cls, t.attend_cls) == 0 &&
         p->checkin == LMS_CK_NONE) {
@@ -862,6 +917,57 @@ static void send_clear_to(lms_peer_t* p, unsigned id, unsigned sess) {
     lms_msg_add(&m, "why", "recall");
     peer_enqueue(p, m.b.p, m.b.len);
     lms_msg_free(&m);
+}
+
+/* 断线期间下发的配置/守护补发。必须已授权（authed）才发：CFG/GUARD 会改
+   学生机配置与进程名单；HELLO 时新客户端还没回 AUTH，所以这里跳过，
+   AUTH 验毕（handle_auth）再调一次。老学生端无此能力，补发同样被挡。 */
+static void resend_cfg_guard_locked(lms_peer_t* p) {
+    if (!p || !p->authed) return;
+    if (t.cfg_all && t.cfg_len > 0 && GetTickCount() - t.cfg_at < 600000) {
+        peer_enqueue(p, t.cfg_payload, t.cfg_len);
+        p->cfg_state = 1;
+        strcpy(p->cfg_info, "等待确认");
+    }
+    if (t.guard_all && t.guard_len > 0 && GetTickCount() - t.guard_at < 600000) {
+        peer_enqueue(p, t.guard_payload, t.guard_len);
+        p->guard_state = 1;
+        strcpy(p->guard_info, "等待确认");
+    }
+    t.ver++;
+}
+
+/* AUTH 应答验证（dispatch 已持锁调用）：sauth 应为
+   HMAC(派生密钥, "S"+nonce1+nonce2) 的 hex。验毕置 authed 并补发配置/守护。
+   失败不踢线（与老客户端兼容），只是停在未授权状态、高危指令不可用。 */
+static void handle_auth(lms_peer_t* p, const char* payload) {
+    if (p->authed) return;
+    if (!t.cfg->link.token[0] || !p->nonce1[0] || !p->nonce2[0]) return;
+    char sauth[65] = "";
+    lms_msg_get(payload, "sauth", sauth, sizeof(sauth));
+    if (strlen(sauth) != 64) {
+        LOG_WARN("lms-teacher: %s AUTH malformed, remain unauthorized", p->ip);
+        return;
+    }
+    unsigned char key[32];
+    char expect[65] = "";
+    char macdata[80];
+    if (!lms_derive_key(t.cfg->link.token, LMS_AUTH_LABEL, key)) return;
+    _snprintf(macdata, sizeof(macdata), "S%s%s", p->nonce1, p->nonce2);
+    macdata[sizeof(macdata) - 1] = '\0';
+    if (!lms_hmac_hex(key, macdata, expect, sizeof(expect))) return;
+    /* 定长比较，恒定时间巡行（64 字符），避免逐字短路的计时侧信道（纵深，
+       明文 token 兼容路径下意义有限，但新路径不留这个口子）。 */
+    unsigned diff = 0;
+    for (int i = 0; i < 64; i++) diff |= (unsigned)(unsigned char)(expect[i] ^ sauth[i]);
+    if (diff != 0) {
+        LOG_WARN("lms-teacher: %s AUTH verify failed, remain unauthorized", p->ip);
+        return;
+    }
+    p->authed = true;
+    LOG_INFO("lms-teacher: %s authenticated (hmac1)", p->ip);
+    t.ver++;
+    resend_cfg_guard_locked(p);
 }
 
 /* 重连补发：这台机器有"撤回帧发出去时正好断线"的记录（LOST），
@@ -1029,6 +1135,8 @@ static void dispatch(lms_peer_t* p, const char* payload) {
     if (strcmp(type, LMS_T_HELLO) == 0) { handle_hello(p, payload); return; }
     if (!p->identified) return;
 
+    if (strcmp(type, LMS_T_AUTH) == 0) { handle_auth(p, payload); return; }
+
     p->last_rx = GetTickCount();
 
     if (strcmp(type, LMS_T_PONG) == 0) {
@@ -1155,6 +1263,10 @@ static void accept_new(void) {
 
         lms_set_nonblock(c);
         char ip[46];
+        /* inet_ntoa 非线程安全（静态缓冲）：此处唯一调用点是网络线程且结果
+           立刻拷进 ip，当前安全。x86 工具链下 inet_ntop 不可直接链接
+           （头文件/库版本差异），故保留 inet_ntoa；禁止把这行挪到多线程或
+           延迟读取返回值。 */
         _snprintf(ip, sizeof(ip), "%s", inet_ntoa(addr.sin_addr));
         ip[sizeof(ip) - 1] = '\0';
 
@@ -1263,7 +1375,9 @@ static DWORD WINAPI teacher_thread(LPVOID param) {
         t.ls = INVALID_SOCKET;
         return 0;
     }
-    if (listen(t.ls, 32) == SOCKET_ERROR) {
+    /* backlog 128：开机全班同时重连时 32 易溢出（靠 TCP 重传恢复、慢）。
+       监听队列只占内核资源，无副作用。 */
+    if (listen(t.ls, 128) == SOCKET_ERROR) {
         LOG_ERROR("lms-teacher: listen failed err=%d", WSAGetLastError());
         closesocket(t.ls);
         t.ls = INVALID_SOCKET;
@@ -1284,10 +1398,26 @@ static DWORD WINAPI teacher_thread(LPVOID param) {
         EnterCriticalSection(&t.cs);
         fd_set rf;
         FD_ZERO(&rf);
+        /* FD_SET 只接受值 < FD_SETSIZE 的 socket；Windows 的 SOCKET 值不保证
+           小于它，进程句柄很多时 FD_SET 会写穿 fd_set。监听 socket 越界只能
+           记错放弃本轮（不该发生，句柄在启动初期分配）。 */
+        if (t.ls == INVALID_SOCKET || t.ls >= FD_SETSIZE) {
+            LOG_ERROR("lms-teacher: listen socket %llu >= FD_SETSIZE %d, cannot select",
+                      (unsigned long long)t.ls, FD_SETSIZE);
+            LeaveCriticalSection(&t.cs);
+            Sleep(500);
+            continue;
+        }
         FD_SET(t.ls, &rf);
         SOCKET maxfd = t.ls;
         for (int i = 0; i < LMS_MAX_PEERS; i++) {
             if (t.peers[i].used && t.peers[i].online && t.peers[i].s != INVALID_SOCKET) {
+                if (t.peers[i].s >= FD_SETSIZE) {
+                    LOG_WARN("lms-teacher: peer socket too large (%llu), kicking %s",
+                             (unsigned long long)t.peers[i].s, t.peers[i].ip);
+                    peer_close(&t.peers[i], "socket >= FD_SETSIZE");
+                    continue;
+                }
                 FD_SET(t.peers[i].s, &rf);
                 if (t.peers[i].s > maxfd) maxfd = t.peers[i].s;
             }
@@ -1589,7 +1719,12 @@ int lms_teacher_rich_degraded(void) {
 
 /* 发 BEGIN：告诉学生端这条消息有多大、分几块。调用方必须持锁。 */
 static void rich_send_begin_locked(lms_peer_t* p, lms_msg_rec_t* r) {
-    char lens[128] = "", ws[128] = "", hs[128] = "";
+    char lens[128] = "", ws[128] = "", hs[128] = "", crcs[256] = "";
+    /* 组装完整性校验：BEGIN 带 RTF 与每张图的 CRC32，学生端在 END 时比对。
+       此前只有总长比对，分块重发错位拼接时长度仍对得上、坏内容照样显示。 */
+    char rtf_crc_s[16] = "";
+    _snprintf(rtf_crc_s, sizeof(rtf_crc_s), "%u",
+              lms_rich_crc(r->rich_rtf, r->rich_rtf_len));
     for (int i = 0; i < r->rich_img_n; i++) {
         char one[16];
 
@@ -1602,6 +1737,10 @@ static void rich_send_begin_locked(lms_peer_t* p, lms_msg_rec_t* r) {
         strncat(ws, one, sizeof(ws) - strlen(ws) - 1);
         _snprintf(one, sizeof(one), "%s%d", i ? "," : "", r->rich_img_h[i]);
         strncat(hs, one, sizeof(hs) - strlen(hs) - 1);
+
+        _snprintf(one, sizeof(one), "%s%u", i ? "," : "",
+                  lms_rich_crc(r->rich_img[i], r->rich_img_len[i]));
+        strncat(crcs, one, sizeof(crcs) - strlen(crcs) - 1);
     }
 
     lms_msg_t b;
@@ -1616,6 +1755,8 @@ static void rich_send_begin_locked(lms_peer_t* p, lms_msg_rec_t* r) {
     lms_msg_add(&b, "img_len", lens);
     lms_msg_add(&b, "img_w", ws);
     lms_msg_add(&b, "img_h", hs);
+    lms_msg_add(&b, "rtf_crc", rtf_crc_s);
+    lms_msg_add(&b, "img_crc", crcs);
     lms_msg_add(&b, "title", r->title);
     peer_enqueue(p, b.b.p, b.b.len);
     lms_msg_free(&b);
@@ -2075,6 +2216,13 @@ static int send_payload_common(const char* type, const char* payload,
         lms_peer_t* p = &t.peers[i];
         if (!p->used || !p->online) continue;
         if (!all && !target_match(p, ips, n)) continue;
+        /* 配置/守护是高危下发：未通过 AUTH（老客户端、空密钥、验签失败）
+           一律不发，直接计失败并在行内说明原因。 */
+        if (!p->authed) {
+            if (guard) { p->guard_state = 3; strcpy(p->guard_info, "未授权：需新版客户端并配置共享密钥"); t.guard_total++; t.guard_fail++; }
+            else       { p->cfg_state = 3;   strcpy(p->cfg_info, "未授权：需新版客户端并配置共享密钥");   t.cfg_total++;   t.cfg_fail++; }
+            continue;
+        }
         peer_enqueue(p, m.b.p, m.b.len);
         if (guard) {
             p->guard_state = 1;
@@ -2185,6 +2333,17 @@ static bool upd_load(int slot) {
     s_upd.data[slot]  = buf;
     s_upd.len[slot]   = (int)sz;
     s_upd.total[slot] = (int)((sz + LMS_MAX_CHUNK - 1) / LMS_MAX_CHUNK);
+
+    /* 整包 HMAC（共享密钥派生）：登记时算好，UPD_BEGIN 下发。
+       学生端验签通过才视为下载可信——伪造教师端没有共享密钥，造不出
+       与其恶意包体匹配的 HMAC。此前只有帧内自带 sha256（发送方自证）。 */
+    s_upd.pkg[slot].hmac[0] = '\0';
+    {
+        unsigned char key[32], mac[32];
+        if (t.cfg && lms_derive_key(t.cfg->link.token, LMS_UPD_LABEL, key) &&
+            util_hmac_sha256(key, 32, buf, (int)sz, mac))
+            lms_hex_encode(mac, 32, s_upd.pkg[slot].hmac);
+    }
     return true;
 }
 
@@ -2237,6 +2396,7 @@ static void upd_send_begin_locked(lms_peer_t* p) {
     lms_msg_add_int(&m, "chunk", LMS_MAX_CHUNK);
     lms_msg_add_int(&m, "total", s_upd.total[slot]);
     lms_msg_add(&m, "sha256", pk->sha256);
+    if (pk->hmac[0]) lms_msg_add(&m, "hmac", pk->hmac);
     peer_enqueue(p, m.b.p, m.b.len);
     lms_msg_free(&m);
 
@@ -2291,6 +2451,14 @@ int lms_teacher_update_start(const char** ips, int n, bool all, bool allow_same)
         if (!strstr(p->caps, LMS_CAP_UPDATE)) {
             p->upd_state = LMS_UPD_SKIPPED;
             util_utf8_copy(p->upd_info, sizeof(p->upd_info), "客户端过旧，需手工升级");
+            continue;
+        }
+
+        /* 更新包要带 HMAC 验签：未 authed 的连接（老客户端、空密钥）推不了，
+           否则伪造教师端可借教师机名义下发任意 exe（本轮审查 S1）。 */
+        if (!p->authed) {
+            p->upd_state = LMS_UPD_SKIPPED;
+            util_utf8_copy(p->upd_info, sizeof(p->upd_info), "未授权：需新版客户端并配置共享密钥");
             continue;
         }
 
@@ -2634,6 +2802,17 @@ static int power_send(const char** ips, int n, bool all, int kind) {
             p->power_kind = kind;
             p->reboot_at = GetTickCount();
             util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), "离线未执行");
+            t.ver++;
+            continue;
+        }
+
+        /* 未授权（老客户端/空密钥/ AUTH 未验毕）：关机重启是高危指令，
+           必须 authed 才下发。标 SKIPPED 并写明原因。 */
+        if (!p->authed) {
+            p->reboot_state = LMS_RB_SKIPPED;
+            p->power_kind = kind;
+            p->reboot_at = GetTickCount();
+            util_utf8_copy(p->reboot_info, sizeof(p->reboot_info), "未授权：需新版客户端并配置共享密钥");
             t.ver++;
             continue;
         }

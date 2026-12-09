@@ -32,6 +32,9 @@
 
 /* 学生端 → 教师端 */
 #define LMS_T_HELLO          "HELLO"
+/* 挑战应答第二趟：学生用共享密钥回 HMAC 证明自己，教师验毕才标记 authed。
+   只有 authed 的连接能收更新包、配置、守护、关机重启等高危指令。 */
+#define LMS_T_AUTH           "AUTH"
 #define LMS_T_PONG           "PONG"
 #define LMS_T_MSG_ACK        "MSG_ACK"
 #define LMS_T_CFG_ACK        "CFG_ACK"
@@ -158,6 +161,11 @@
 #define LMS_CAP_REBOOT_OS    "rebootos"   /* 能执行整机重启（1.0.8 起） */
 #define LMS_CAP_SHUTDOWN_OS  "shutdownos" /* 能执行整机关机（1.1.0 起） */
 #define LMS_CAP_RICHMSG      "richmsg"    /* 能收 MSG_RICH_*（富文本+图片） */
+#define LMS_CAP_HMAC         "hmac1"      /* 支持 HELLO 挑战应答与更新包 HMAC 验签 */
+
+/* HMAC 子密钥派生标签（两端共用同一常量，防各自写错字符串导致互验不上） */
+#define LMS_AUTH_LABEL       "lms-auth-v1"  /* HELLO 挑战应答 */
+#define LMS_UPD_LABEL        "lms-upd-v1"   /* 更新包整包 HMAC */
 
 /* 富文本消息的规格上限。超过在教师端发送前就拦下，不发出去。
    图片不进正文流：卡片宽 400，图文混排会把图挤成一条缝；独立缩略图区
