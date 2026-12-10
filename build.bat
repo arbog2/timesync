@@ -81,19 +81,19 @@ if errorlevel 1 goto :fail
 
 echo [build] compiling student sources...
 "%CL_EXE%" %CFLAGS% /I"%SDKINC%\um" /I"%SDKINC%\shared" /I"%SDKINC%\ucrt" /I"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\include" ^
-  /c src\util.c src\config.c src\config_extra.c src\ntp.c src\timeset.c src\service.c src\task.c src\auth.c src\startup.c src\ntpserver.c src\watermark.c src\cguard.c src\trayguard.c src\netguard.c src\lms_net.c src\lms_agent.c src\lms_guard.c src\lms_notify.c src\lms_studentcfg.c src\lms_rich.c src\lms_img.cpp src\window.c src\main.c
+  /c src\util.c src\config.c src\config_extra.c src\ntp.c src\timeset.c src\service.c src\task.c src\auth.c src\startup.c src\ntpserver.c src\watermark.c src\cguard.c src\trayguard.c src\netguard.c src\lms_net.c src\lms_scrrun.c src\lms_agent.c src\lms_guard.c src\lms_notify.c src\lms_studentcfg.c src\lms_rich.c src\lms_img.cpp src\window.c src\main.c
 if errorlevel 1 goto :fail
 
 echo [build] compiling teacher sources...
 "%CL_EXE%" %CFLAGS% /I"%SDKINC%\um" /I"%SDKINC%\shared" /I"%SDKINC%\ucrt" /I"%VSDIR%\VC\Tools\MSVC\%MTOOLS%\include" ^
-  /Isrc\third_party\sqlite /c src\lms_teacher.c src\lms_teachui.c src\lms_roster.c src\lms_inflate.c src\lms_zip.c src\lms_xlsx.c src\lms_db.c src\lms_update.c src\lms_teachrich.c src\lms_rich.c src\lms_img.cpp src\teacher_main.c
+  /Isrc\third_party\sqlite /c src\lms_teacher.c src\lms_teachui.c src\lms_roster.c src\lms_inflate.c src\lms_zip.c src\lms_xlsx.c src\lms_db.c src\lms_update.c src\lms_script.c src\lms_scrrun.c src\lms_teachrich.c src\lms_rich.c src\lms_img.cpp src\teacher_main.c
 if errorlevel 1 goto :fail
 
 set "SHARED=util.obj config.obj config_extra.obj ntpserver.obj lms_net.obj lms_rich.obj lms_img.obj"
 REM lms_rich.obj / lms_img.obj are already in SHARED -- listing them again
 REM here caused LNK4042 (duplicate object). Keep them only in SHARED.
-set "STUDENT= ntp.obj timeset.obj service.obj task.obj auth.obj startup.obj watermark.obj cguard.obj trayguard.obj netguard.obj lms_agent.obj lms_guard.obj lms_notify.obj lms_studentcfg.obj window.obj main.obj"
-set "TEACHER= lms_teacher.obj lms_teachui.obj lms_roster.obj lms_inflate.obj lms_zip.obj lms_xlsx.obj lms_db.obj lms_update.obj lms_teachrich.obj sqlite3.obj teacher_main.obj"
+set "STUDENT= ntp.obj timeset.obj service.obj task.obj auth.obj startup.obj watermark.obj cguard.obj trayguard.obj netguard.obj lms_agent.obj lms_scrrun.obj lms_guard.obj lms_notify.obj lms_studentcfg.obj window.obj main.obj"
+set "TEACHER= lms_teacher.obj lms_teachui.obj lms_roster.obj lms_inflate.obj lms_zip.obj lms_xlsx.obj lms_db.obj lms_update.obj lms_script.obj lms_scrrun.obj lms_teachrich.obj sqlite3.obj teacher_main.obj"
 
 if defined RC_EXE (
   "%LINK_EXE%" %LFLAGS% /LIBPATH:"%SDKLIB%" /LIBPATH:"%SDKROOT%\Lib\%SDKVER%\ucrt\x64" ^

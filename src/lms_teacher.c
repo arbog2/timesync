@@ -13,6 +13,8 @@
 #include "lms_roster.h"
 #include "lms_db.h"
 #include "lms_update.h"
+#include "lms_script.h"
+#include "lms_scrrun.h"
 #include "lms_rich.h"
 #include "util.h"
 
@@ -106,6 +108,19 @@ typedef struct {
     DWORD  upd_sent_at;     /* 当前块发出时刻，超时重发用 */
     int    upd_try;         /* 当前块已重发次数 */
     char   upd_reason[64];  /* 失败/跳过原因 */
+
+    /* 批量执行脚本（传送/本地两种）：每台一份状态，与 upd_* 平行。
+       scr_timeout_sec 是本次 EXEC 的超时（秒），tick 据此判"无回执超时"。 */
+    int    scr_state;       /* LMS_SCR_* */
+    int    scr_pct;
+    char   scr_info[160];   /* 拼好的摘要，界面第 8 列直接显示 */
+    unsigned scr_id;        /* 当前脚本会话号 */
+    int    scr_seq;         /* 传送模式下一块序号 */
+    DWORD  scr_sent_at;     /* 当前块/EXEC 发出时刻 */
+    DWORD  scr_done_at;     /* 到终态的时刻，保留 5 分钟后清回 IDLE */
+    int    scr_try;         /* 当前块重发次数 */
+    int    scr_timeout_sec; /* 本次执行超时（秒） */
+    int    scr_exit;        /* 学生端回执退出码，未执行为 -1 */
 
     /* 批量重启 / 关机：下发那一刻的进程启动时刻与开机时刻。
        两个都变了才算真重启——只比进程启动时刻，客户端崩溃被看门狗
@@ -437,6 +452,11 @@ static lms_msg_rec_t* rec_last_normal_locked(void);
 static void handle_upd_ack(lms_peer_t* p, const char* payload);
 static void handle_upd_result(lms_peer_t* p, const char* payload);
 static void upd_tick_locked(void);
+
+/* 定义在下面的"批量执行脚本"一节 */
+static void handle_scr_ack(lms_peer_t* p, const char* payload);
+static void handle_scr_result(lms_peer_t* p, const char* payload);
+static void scr_tick_locked(void);
 
 /* 定义在下面的"批量重启 / 关机"一节 */
 static void handle_power_ack(lms_peer_t* p, const char* payload, int kind);
@@ -1149,6 +1169,8 @@ static void dispatch(lms_peer_t* p, const char* payload) {
     if (strcmp(type, LMS_T_GUARD_ACK) == 0) { handle_cfg_ack(p, payload, true); return; }
     if (strcmp(type, LMS_T_UPD_ACK) == 0)    { handle_upd_ack(p, payload); return; }
     if (strcmp(type, LMS_T_UPD_RESULT) == 0) { handle_upd_result(p, payload); return; }
+    if (strcmp(type, LMS_T_SCRIPT_ACK) == 0)    { handle_scr_ack(p, payload); return; }
+    if (strcmp(type, LMS_T_SCRIPT_RESULT) == 0) { handle_scr_result(p, payload); return; }
     if (strcmp(type, LMS_T_REBOOT_OS_ACK) == 0) { handle_power_ack(p, payload, LMS_PWR_REBOOT); return; }
     if (strcmp(type, LMS_T_SHUTDOWN_OS_ACK) == 0) { handle_power_ack(p, payload, LMS_PWR_SHUTDOWN); return; }
     if (strcmp(type, LMS_T_CHECKIN_REQ) == 0) { handle_checkin_req(p, payload); return; }
@@ -1471,6 +1493,7 @@ static DWORD WINAPI teacher_thread(LPVOID param) {
         recall_tick_locked();
         rich_tick_locked();
         upd_tick_locked();
+        scr_tick_locked();
         reboot_tick_locked();
 
         /* 签到超时自动结束，避免教师端崩了学生被永久锁住 */
@@ -1698,6 +1721,10 @@ int lms_teacher_snapshot(lms_peer_info_t* out, int cap) {
         o->reboot_state = p->reboot_state;
         o->power_kind = p->power_kind;
         strncpy(o->reboot_info, p->reboot_info, sizeof(o->reboot_info) - 1);
+        o->scr_state = p->scr_state;
+        o->scr_pct = p->scr_pct;
+        o->scr_exit = p->scr_exit;
+        strncpy(o->scr_info, p->scr_info, sizeof(o->scr_info) - 1);
         strncpy(o->mac, p->mac, sizeof(o->mac) - 1);
     }
     LeaveCriticalSection(&t.cs);
@@ -2418,6 +2445,14 @@ int lms_teacher_update_start(const char** ips, int n, bool all, bool allow_same)
 
     EnterCriticalSection(&t.cs);
 
+    /* 与脚本传送互斥：两边都在拉模式分块，不必要的并发只抢发送队列 */
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        if (t.peers[i].used && t.peers[i].scr_state == LMS_SCR_SENDING) {
+            LeaveCriticalSection(&t.cs);
+            return -3;
+        }
+    }
+
     upd_reset();
     s_upd.npkg = np;
     s_upd.id = GetTickCount();
@@ -2656,6 +2691,509 @@ void lms_teacher_update_stats(int* total, int* ready, int* done,
     if (done)    *done = c;
     if (failed)  *failed = d;
     if (skipped) *skipped = e;
+}
+
+/* ---- 批量执行脚本 ---- */
+
+/* 同一时刻只跑一个脚本会话（传送或本地二选一）。结构与 s_upd 平行：
+   传送模式整文件读进内存拉模式分块；本地模式不读文件、data 为空，
+   s_scr.local_path/expect_sha256 供 EXEC 时下发给每台机器。 */
+static struct {
+    bool      active;
+    unsigned  id;
+    bool      local;
+    lms_script_pkg_t pkg;
+    char      hmac[65];
+    unsigned char* data;
+    int       len;
+    int       total;
+    char      local_path[1024];
+    char      expect_sha[65];
+} s_scr;
+
+/* 清理会话内存（不进锁外调用处须保证已持 t.cs 或单线程时机） */
+static void scr_session_clear_locked(void) {
+    if (s_scr.data) { free(s_scr.data); s_scr.data = NULL; }
+    memset(&s_scr, 0, sizeof(s_scr));
+}
+
+/* 全部机器的脚本状态回到空闲。传送中的发 ABORT 让学生端删 .part；
+   执行中的不发（学生端没有中止语义，执行完的回执按 id 过滤直接丢弃）。 */
+static void scr_clear_states_locked(void) {
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* p = &t.peers[i];
+        if (p->scr_state == LMS_SCR_SENDING && p->online) {
+            lms_msg_t m;
+            lms_msg_init(&m, LMS_T_SCRIPT_ABORT);
+            lms_msg_add_int(&m, "id", (long long)p->scr_id);
+            peer_enqueue(p, m.b.p, m.b.len);
+            lms_msg_free(&m);
+        }
+        p->scr_state = LMS_SCR_IDLE;
+        p->scr_pct = 0;
+        p->scr_exit = -1;
+        p->scr_info[0] = '\0';
+        p->scr_try = 0;
+        p->scr_seq = 0;
+        p->scr_done_at = 0;
+    }
+}
+
+void lms_teacher_script_reset(void) {
+    if (!t.th) return;
+    EnterCriticalSection(&t.cs);
+    scr_clear_states_locked();
+    scr_session_clear_locked();
+    t.ver++;
+    LeaveCriticalSection(&t.cs);
+}
+
+/* 逐台决策（两种模式共用）：能力位、授权。决定 QUEUED 或 SKIPPED+原因。 */
+static bool scr_decide_locked(lms_peer_t* p, const char* queued_info) {
+    p->scr_pct = 0;
+    p->scr_exit = -1;
+    p->scr_try = 0;
+    p->scr_seq = 0;
+    p->scr_done_at = 0;
+    if (!strstr(p->caps, LMS_CAP_SCRIPT)) {
+        p->scr_state = LMS_SCR_SKIPPED;
+        util_utf8_copy(p->scr_info, sizeof(p->scr_info), "客户端过旧，需手工升级");
+        return false;
+    }
+    if (!p->authed) {
+        p->scr_state = LMS_SCR_SKIPPED;
+        util_utf8_copy(p->scr_info, sizeof(p->scr_info), "未授权：需新版客户端并配置共享密钥");
+        return false;
+    }
+    p->scr_state = LMS_SCR_QUEUED;
+    p->scr_id = s_scr.id;
+    util_utf8_copy(p->scr_info, sizeof(p->scr_info), queued_info);
+    return true;
+}
+
+static bool scr_any_upd_sending_locked(void) {
+    for (int i = 0; i < LMS_MAX_PEERS; i++)
+        if (t.peers[i].used && t.peers[i].upd_state == LMS_UPD_SENDING) return true;
+    return false;
+}
+
+static void scr_send_chunk_locked(lms_peer_t* p, bool retry) {
+    if (!s_scr.active || s_scr.local || !s_scr.data) return;
+    if (p->scr_seq < 0 || p->scr_seq >= s_scr.total) return;
+
+    int off = p->scr_seq * LMS_MAX_CHUNK;
+    int n = s_scr.len - off;
+    if (n > LMS_MAX_CHUNK) n = LMS_MAX_CHUNK;
+    if (n <= 0) return;
+
+    char* b64 = lms_b64_encode(s_scr.data + off, n);
+    if (!b64) {
+        p->scr_state = LMS_SCR_FAILED;
+        util_utf8_copy(p->scr_info, sizeof(p->scr_info), "内存不足");
+        return;
+    }
+    lms_msg_t m;
+    lms_msg_init(&m, LMS_T_SCRIPT_CHUNK);
+    lms_msg_add_int(&m, "id", (long long)s_scr.id);
+    lms_msg_add_int(&m, "seq", p->scr_seq);
+    lms_msg_add(&m, "data", b64);
+    peer_enqueue(p, m.b.p, m.b.len);
+    lms_msg_free(&m);
+    free(b64);
+
+    if (!retry) p->scr_try = 0;
+    p->scr_sent_at = GetTickCount();
+    p->scr_pct = (int)((long long)(p->scr_seq + 1) * 100 / s_scr.total);
+    _snprintf(p->scr_info, sizeof(p->scr_info), "下发脚本 %d%%", p->scr_pct);
+    p->scr_info[sizeof(p->scr_info) - 1] = '\0';
+}
+
+static void scr_send_begin_locked(lms_peer_t* p) {
+    lms_msg_t m;
+    lms_msg_init(&m, LMS_T_SCRIPT_BEGIN);
+    lms_msg_add_int(&m, "id", (long long)s_scr.id);
+    lms_msg_add(&m, "name", s_scr.pkg.name);
+    lms_msg_add(&m, "ext", s_scr.pkg.ext);
+    lms_msg_add_int(&m, "size", s_scr.pkg.size);
+    lms_msg_add_int(&m, "chunk", LMS_MAX_CHUNK);
+    lms_msg_add_int(&m, "total", s_scr.total);
+    lms_msg_add(&m, "sha256", s_scr.pkg.sha256);
+    if (s_scr.hmac[0]) lms_msg_add(&m, "hmac", s_scr.hmac);
+    peer_enqueue(p, m.b.p, m.b.len);
+    lms_msg_free(&m);
+
+    p->scr_state = LMS_SCR_SENDING;
+    p->scr_seq = 0;
+    p->scr_try = 0;
+    p->scr_sent_at = GetTickCount();
+    util_utf8_copy(p->scr_info, sizeof(p->scr_info), "准备接收");
+
+    scr_send_chunk_locked(p, false);
+}
+
+int lms_teacher_script_start(const char** ips, int n, bool all) {
+    const lms_script_pkg_t* pk = lms_script_pkg();
+    if (!pk) return -1;
+    if (!t.th) return 0;
+
+    EnterCriticalSection(&t.cs);
+
+    if (scr_any_upd_sending_locked()) {
+        LeaveCriticalSection(&t.cs);
+        return -3;
+    }
+
+    /* 读整文件并算整包 HMAC（与更新包同一套路，标签换成脚本专用） */
+    unsigned char* buf = NULL;
+    long long fsize = 0;
+    {
+        WCHAR wpath[MAX_PATH * 2] = L"";
+        if (MultiByteToWideChar(CP_UTF8, 0, pk->path, -1, wpath, MAX_PATH * 2) <= 0) {
+            LeaveCriticalSection(&t.cs);
+            return -2;
+        }
+        FILE* f = NULL;
+        if (_wfopen_s(&f, wpath, L"rb") != 0 || !f) {
+            LeaveCriticalSection(&t.cs);
+            return -2;
+        }
+        _fseeki64(f, 0, SEEK_END);
+        fsize = _ftelli64(f);
+        _fseeki64(f, 0, SEEK_SET);
+        if (fsize <= 0 || fsize > LMS_SCRIPT_MAX_SIZE) { fclose(f); LeaveCriticalSection(&t.cs); return -2; }
+        buf = (unsigned char*)malloc((size_t)fsize);
+        if (!buf) { fclose(f); LeaveCriticalSection(&t.cs); return -2; }
+        size_t rd = fread(buf, 1, (size_t)fsize, f);
+        fclose(f);
+        if ((long long)rd != fsize) {
+            free(buf);
+            LeaveCriticalSection(&t.cs);
+            return -2;
+        }
+    }
+
+    scr_clear_states_locked();
+    scr_session_clear_locked();
+    s_scr.active = true;
+    s_scr.local = false;
+    s_scr.id = GetTickCount();
+    if (s_scr.id == 0) s_scr.id = 1;
+    s_scr.pkg = *pk;
+    s_scr.data = buf;
+    s_scr.len = (int)fsize;
+    s_scr.total = (int)((fsize + LMS_MAX_CHUNK - 1) / LMS_MAX_CHUNK);
+    s_scr.hmac[0] = '\0';
+    {
+        unsigned char key[32], mac[32];
+        if (t.cfg && lms_derive_key(t.cfg->link.token, LMS_SCR_LABEL, key) &&
+            util_hmac_sha256(key, 32, buf, (int)fsize, mac))
+            lms_hex_encode(mac, 32, s_scr.hmac);
+    }
+
+    int queued = 0;
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* p = &t.peers[i];
+        if (!p->used || !p->online) continue;
+        if (!all && !target_match(p, ips, n)) continue;
+        if (scr_decide_locked(p, "已排上")) queued++;
+    }
+
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* p = &t.peers[i];
+        if (p->used && p->online && p->scr_state == LMS_SCR_QUEUED)
+            scr_send_begin_locked(p);
+    }
+
+    t.ver++;
+    LeaveCriticalSection(&t.cs);
+
+    LOG_INFO("script: start id=%u queued=%d file=%s", s_scr.id, queued, s_scr.pkg.name);
+    return queued;
+}
+
+int lms_teacher_script_start_local(const char** ips, int n, bool all,
+                                   const char* local_path, const char* expect_sha256) {
+    char err[128] = "";
+    if (!lms_scr_local_path_ok(local_path, err, sizeof(err))) return -1;
+    if (expect_sha256 && expect_sha256[0] && strlen(expect_sha256) != 64) return -1;
+    if (!t.th) return 0;
+
+    EnterCriticalSection(&t.cs);
+
+    if (scr_any_upd_sending_locked()) {
+        LeaveCriticalSection(&t.cs);
+        return -3;
+    }
+
+    scr_clear_states_locked();
+    scr_session_clear_locked();
+    s_scr.active = true;
+    s_scr.local = true;
+    s_scr.id = GetTickCount();
+    if (s_scr.id == 0) s_scr.id = 1;
+    util_utf8_copy(s_scr.local_path, sizeof(s_scr.local_path), local_path);
+    util_utf8_copy(s_scr.expect_sha, sizeof(s_scr.expect_sha),
+                   expect_sha256 ? expect_sha256 : "");
+    for (char* c = s_scr.expect_sha; *c; c++) *c = (char)tolower((unsigned char)*c);
+
+    int queued = 0;
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* p = &t.peers[i];
+        if (!p->used || !p->online) continue;
+        if (!all && !target_match(p, ips, n)) continue;
+        if (scr_decide_locked(p, "待执行（本地脚本）")) queued++;
+    }
+
+    t.ver++;
+    LeaveCriticalSection(&t.cs);
+
+    LOG_INFO("script: local start id=%u queued=%d path=%s", s_scr.id, queued, local_path);
+    return queued;
+}
+
+int lms_teacher_script_exec(const char** ips, int n, bool all,
+                            int timeout_sec, const char* args) {
+    if (!t.th) return 0;
+    if (timeout_sec < 1) timeout_sec = 120;
+    if (timeout_sec > 3600) timeout_sec = 3600;
+    if (!args) args = "";
+
+    int cnt = 0;
+    EnterCriticalSection(&t.cs);
+
+    if (t.attend_active) {
+        LeaveCriticalSection(&t.cs);
+        return -2;
+    }
+
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* p = &t.peers[i];
+        if (!p->used || !p->online) continue;
+        if (!all && !target_match(p, ips, n)) continue;
+
+        bool eligible = s_scr.local
+            ? (p->scr_state == LMS_SCR_QUEUED)
+            : (p->scr_state == LMS_SCR_READY);
+        if (!eligible) continue;
+
+        lms_msg_t m;
+        lms_msg_init(&m, LMS_T_SCRIPT_EXEC);
+        lms_msg_add_int(&m, "id", (long long)p->scr_id);
+        lms_msg_add(&m, "mode", s_scr.local ? "local" : "trans");
+        lms_msg_add_int(&m, "timeout", timeout_sec);
+        if (args[0]) lms_msg_add(&m, "args", args);
+        if (s_scr.local) {
+            lms_msg_add(&m, "path", s_scr.local_path);
+            if (s_scr.expect_sha[0]) lms_msg_add(&m, "sha256", s_scr.expect_sha);
+        }
+        peer_enqueue(p, m.b.p, m.b.len);
+        lms_msg_free(&m);
+
+        p->scr_state = LMS_SCR_RUNNING;
+        p->scr_timeout_sec = timeout_sec;
+        p->scr_sent_at = GetTickCount();
+        p->scr_done_at = 0;
+        p->scr_exit = -1;
+        util_utf8_copy(p->scr_info, sizeof(p->scr_info), "已下发执行…");
+        cnt++;
+    }
+
+    t.ver++;
+    LeaveCriticalSection(&t.cs);
+
+    LOG_INFO("script: exec sent to %d student(s) timeout=%d local=%d",
+             cnt, timeout_sec, s_scr.local ? 1 : 0);
+    return cnt > 0 ? cnt : -1;
+}
+
+static void handle_scr_ack(lms_peer_t* p, const char* payload) {
+    if (!s_scr.active || s_scr.local) return;
+    unsigned id = (unsigned)lms_msg_get_int(payload, "id", 0);
+    int seq = lms_msg_get_int(payload, "seq", -1);
+    if (id != s_scr.id) return;
+    if (p->scr_state != LMS_SCR_SENDING) return;
+    if (seq != p->scr_seq) return;
+
+    p->scr_seq++;
+    p->scr_try = 0;
+
+    if (p->scr_seq >= s_scr.total) {
+        lms_msg_t m;
+        lms_msg_init(&m, LMS_T_SCRIPT_END);
+        lms_msg_add_int(&m, "id", (long long)s_scr.id);
+        peer_enqueue(p, m.b.p, m.b.len);
+        lms_msg_free(&m);
+        p->scr_pct = 100;
+        util_utf8_copy(p->scr_info, sizeof(p->scr_info), "等待校验");
+    } else {
+        scr_send_chunk_locked(p, false);
+    }
+    t.ver++;
+}
+
+/* 摘要里拼一句话原因：优先回执 reason，其次 stderr 首行（err 已单行化） */
+static void scr_summary_from_result(lms_peer_t* p, const char* state,
+                                    const char* reason, const char* err,
+                                    int exit_code, long dur_ms) {
+    char first_err[96] = "";
+    if (err && err[0]) {
+        const char* nl = strstr(err, "\\n");
+        size_t m = nl ? (size_t)(nl - err) : strlen(err);
+        if (m >= sizeof(first_err)) m = sizeof(first_err) - 1;
+        memcpy(first_err, err, m);
+        first_err[m] = '\0';
+    }
+    const char* why = reason[0] ? reason : first_err;
+    double secs = dur_ms / 1000.0;
+
+    if (strcmp(state, "running") == 0) {
+        util_utf8_copy(p->scr_info, sizeof(p->scr_info), "执行中…");
+    } else if (strcmp(state, "done") == 0) {
+        _snprintf(p->scr_info, sizeof(p->scr_info),
+                  "成功 · %.1fs", secs);
+    } else if (strcmp(state, "timeout") == 0) {
+        _snprintf(p->scr_info, sizeof(p->scr_info),
+                  "执行超时%s%s", why[0] ? " · " : "", why);
+    } else if (strcmp(state, "rejected") == 0) {
+        _snprintf(p->scr_info, sizeof(p->scr_info), "被拒绝%s%s",
+                  why[0] ? " · " : "", why);
+    } else {
+        _snprintf(p->scr_info, sizeof(p->scr_info),
+                  "失败 · 退出码 %d%s%s", exit_code,
+                  why[0] ? " · " : "", why);
+    }
+    p->scr_info[sizeof(p->scr_info) - 1] = '\0';
+}
+
+static void handle_scr_result(lms_peer_t* p, const char* payload) {
+    char state[16] = "", reason[128] = "", err[2048] = "", ch[16] = "";
+    long exit_code = lms_msg_get_int(payload, "exit", -1);
+    long dur_ms = lms_msg_get_int(payload, "dur", 0);
+    unsigned id = (unsigned)lms_msg_get_int(payload, "id", 0);
+    lms_msg_get(payload, "state", state, sizeof(state));
+    lms_msg_get(payload, "reason", reason, sizeof(reason));
+    lms_msg_get(payload, "err", err, sizeof(err));
+    lms_msg_get(payload, "ch", ch, sizeof(ch));
+
+    /* 换批次后的迟到回执按会话号丢弃，避免旧结果覆盖新批次状态 */
+    if (id != 0 && p->scr_id != 0 && id != p->scr_id) return;
+
+    p->scr_exit = (int)exit_code;
+
+    if (strcmp(state, "running") == 0) {
+        p->scr_state = LMS_SCR_RUNNING;
+        util_utf8_copy(p->scr_info, sizeof(p->scr_info),
+                       strcmp(ch, "service") == 0 ? "管理员执行中（服务）" :
+                       strcmp(ch, "runas") == 0 ? "管理员执行中（授权）" :
+                       "执行中…");
+    } else if (strcmp(state, "done") == 0) {
+        p->scr_state = LMS_SCR_DONE;
+        p->scr_pct = 100;
+        scr_summary_from_result(p, state, reason, err, (int)exit_code, dur_ms);
+        p->scr_done_at = GetTickCount();
+    } else if (strcmp(state, "timeout") == 0) {
+        p->scr_state = LMS_SCR_FAILED;
+        scr_summary_from_result(p, state, reason, err, (int)exit_code, dur_ms);
+        p->scr_done_at = GetTickCount();
+    } else if (strcmp(state, "rejected") == 0) {
+        p->scr_state = LMS_SCR_SKIPPED;
+        scr_summary_from_result(p, state, reason, err, (int)exit_code, dur_ms);
+        p->scr_done_at = GetTickCount();
+    } else if (strcmp(state, "ready") == 0) {
+        /* 传送模式专用：校验通过，等老师点「执行」 */
+        p->scr_state = LMS_SCR_READY;
+        p->scr_pct = 100;
+        util_utf8_copy(p->scr_info, sizeof(p->scr_info), "就绪，点「执行脚本」");
+    } else if (strcmp(state, "failed") == 0) {
+        p->scr_state = LMS_SCR_FAILED;
+        scr_summary_from_result(p, state, reason, err, (int)exit_code, dur_ms);
+        p->scr_done_at = GetTickCount();
+    }
+    p->scr_info[sizeof(p->scr_info) - 1] = '\0';
+
+    LOG_INFO("script: %s -> %s exit=%ld %s", p->ip, state, exit_code, reason);
+    t.ver++;
+}
+
+static void scr_tick_locked(void) {
+    DWORD now = GetTickCount();
+
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* p = &t.peers[i];
+        if (!p->used) continue;
+
+        /* 终态保留 5 分钟后清回空闲，与重启那条线的留存策略一致 */
+        if ((p->scr_state == LMS_SCR_DONE || p->scr_state == LMS_SCR_FAILED ||
+             p->scr_state == LMS_SCR_SKIPPED) &&
+            p->scr_done_at && now - p->scr_done_at > 300 * 1000) {
+            p->scr_state = LMS_SCR_IDLE;
+            p->scr_pct = 0;
+            p->scr_exit = -1;
+            p->scr_info[0] = '\0';
+            p->scr_done_at = 0;
+            t.ver++;
+            continue;
+        }
+
+        if (!p->online) continue;
+
+        /* 执行无回执超时：学生端单机超时已强杀，仅作断线兜底。
+           判定的宽限是脚本超时 + 90 秒（授权弹窗等待、老机器慢重启的余量）。 */
+        if (p->scr_state == LMS_SCR_RUNNING) {
+            DWORD limit = (DWORD)(p->scr_timeout_sec > 0 ? p->scr_timeout_sec : 120) * 1000
+                        + 90 * 1000;
+            if (now - p->scr_sent_at > limit) {
+                p->scr_state = LMS_SCR_FAILED;
+                p->scr_done_at = now;
+                util_utf8_copy(p->scr_info, sizeof(p->scr_info), "执行超时无回执");
+                t.ver++;
+            }
+            continue;
+        }
+
+        if (!s_scr.active || s_scr.local) continue;
+        if (p->scr_state != LMS_SCR_SENDING) continue;
+        if (now - p->scr_sent_at < UPD_CHUNK_TIMEOUT_MS) continue;
+
+        if (p->scr_try >= UPD_CHUNK_RETRY) {
+            p->scr_state = LMS_SCR_FAILED;
+            p->scr_done_at = now;
+            util_utf8_copy(p->scr_info, sizeof(p->scr_info), "传输超时");
+            t.ver++;
+            continue;
+        }
+        p->scr_try++;
+        scr_send_chunk_locked(p, true);
+    }
+}
+
+void lms_teacher_script_stats(int* pending, int* ready, int* running,
+                              int* done, int* failed, int* skipped) {
+    int a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
+
+    EnterCriticalSection(&t.cs);
+    for (int i = 0; i < LMS_MAX_PEERS; i++) {
+        lms_peer_t* p = &t.peers[i];
+        if (!p->used || !p->online) continue;
+        switch (p->scr_state) {
+        case LMS_SCR_QUEUED:
+        case LMS_SCR_SENDING:  a++; break;
+        case LMS_SCR_READY:    b++; break;
+        case LMS_SCR_RUNNING:  c++; break;
+        case LMS_SCR_DONE:     d++; break;
+        case LMS_SCR_FAILED:   e++; break;
+        case LMS_SCR_SKIPPED:  f++; break;
+        default: break;
+        }
+    }
+    LeaveCriticalSection(&t.cs);
+
+    if (pending) *pending = a;
+    if (ready)   *ready = b;
+    if (running) *running = c;
+    if (done)    *done = d;
+    if (failed)  *failed = e;
+    if (skipped) *skipped = f;
 }
 
 /* ---- 批量重启 / 关机 ---- */

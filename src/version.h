@@ -9,7 +9,7 @@
    四段都参与比较：学生端的 build 与更新包的 build 比大小，相同视为"已是最新"。 */
 
 #define APP_VER_MAJOR  1
-#define APP_VER_MINOR  2
+#define APP_VER_MINOR  3
 #define APP_VER_PATCH  1
 #define APP_VER_BUILD  0
 
@@ -18,6 +18,6 @@
 
 /* 给人看 / 给协议用的字符串。改上面四个数字时这里要一起改——
    rc 的预处理器做不了数字转字符串，只能手动同步。 */
-#define APP_VER_STR    "1.2.1.0"
+#define APP_VER_STR    "1.3.1.0"
 
 #endif /* VERSION_H */

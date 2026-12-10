@@ -40,6 +40,12 @@ typedef struct {
     int  reboot_state;     /* LMS_RB_* */
     int  power_kind;       /* LMS_PWR_REBOOT / LMS_PWR_SHUTDOWN / LMS_PWR_WOL */
     char reboot_info[96];
+    /* 批量执行脚本：scr_info 是拼好的摘要（状态+退出码+一句话原因），
+       界面第 8 列直接显示，完整输出 v1 不回传。 */
+    int  scr_state;        /* LMS_SCR_* */
+    int  scr_pct;
+    int  scr_exit;
+    char scr_info[160];
     char mac[LMS_MAC_STR_LEN];   /* 空 = 还没拿到，唤醒会跳过并提示 */
 } lms_peer_info_t;
 
@@ -127,6 +133,26 @@ int  lms_teacher_update_start(const char** ips, int n, bool all, bool allow_same
 int  lms_teacher_update_apply(const char** ips, int n, bool all);
 /* 汇总：排上/待生效/已生效/失败/跳过 */
 void lms_teacher_update_stats(int* total, int* ready, int* done, int* failed, int* skipped);
+
+/* 批量执行脚本（两步式，与更新平行）。
+   传送模式：start 登记文件并分块下发，学生端校验后停在 READY；
+   本地模式：start_local 只记录学生机本地路径（不传文件），逐台标记待执行。
+   两者都要求 script1 能力位 + 已 authed，未授权/过旧的记 SKIPPED 与原因。
+   与批量更新互斥：任一边正在传送时另一边的 start 返回 -3。
+   返回排上队的台数；-1 没有登记脚本/本地路径非法；-2 文件读不了；
+   -3 更新正在传送。 */
+int  lms_teacher_script_start(const char** ips, int n, bool all);
+int  lms_teacher_script_start_local(const char** ips, int n, bool all,
+                                    const char* local_path, const char* expect_sha256);
+/* 第二步：对 READY（传送）/QUEUED（本地）的目标下发 EXEC。
+   返回实际下发台数；-1 没有可执行的目标；-2 签到进行中。 */
+int  lms_teacher_script_exec(const char** ips, int n, bool all,
+                             int timeout_sec, const char* args);
+/* 换模式/换文件时调用：清掉所有机器的脚本状态（传送中的发 ABORT）。 */
+void lms_teacher_script_reset(void);
+/* 汇总：待下发(含传送中)/已就绪/执行中/成功/失败/跳过 */
+void lms_teacher_script_stats(int* pending, int* ready, int* running,
+                              int* done, int* failed, int* skipped);
 
 /* 批量重启（强制重启学生端进程，不动整机）。
    目标只算在线且声明了 reboot 能力的机器；没有该能力位的静默跳过，

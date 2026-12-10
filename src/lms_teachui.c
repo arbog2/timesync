@@ -15,6 +15,8 @@
 #include "lms_rich.h"
 #include "lms_img.h"
 #include "lms_update.h"
+#include "lms_script.h"
+#include "lms_scrrun.h"
 #include "version.h"
 #include "lms_net.h"
 #include "lms_proto.h"
@@ -3853,7 +3855,17 @@ static HWND s_updScopeAll;
 static HWND s_updScopeSel;
 static HWND s_updScopeHint;
 static int  s_updFootCard = -1;      /* 底部动作条卡片（卡片池下标） */
-static int  s_updColW[7] = { 150, 110, 150, 90, 56, 200, 110 };
+static int  s_updColW[8] = { 150, 110, 150, 90, 56, 200, 110, 240 };
+/* 执行脚本区控件（与 s_updPkgInfo 同一声明区，build_upd 时创建） */
+static HWND s_scrInfo;
+static HWND s_scrModeTrans;
+static HWND s_scrModeLocal;
+static HWND s_scrLocalPath;
+static HWND s_scrLocalSha;
+static HWND s_scrArgs;
+static HWND s_scrTimeout;
+static void scr_mode_sync(void);
+static void scr_sync_info(void);
 
 /* 执行方式：全部行 vs 已勾选行。按钮本身不再分"选中/全部"两套，
    范围只由这一个控件决定，避免两个入口各说各话。 */
@@ -3878,8 +3890,9 @@ static void layout_upd(void) {
     if (s_updPkgInfo)
         MoveWindow(s_updPkgInfo, m, top + S(5), W - m * 2 - btnW - S(12), S(22), TRUE);
 
-    /* 底部动作条高度固定：一行执行方式、一行四个动作、一行说明 */
-    int footH = S(112);
+    /* 底部动作条高度固定：一行执行方式、一行动作按钮、一行脚本来源、
+       一行本地路径（本地模式）、一行说明 */
+    int footH = S(168);
     int listTop = top + btnH + S(12);
     int listH = H - listTop - S(10) - footH - m;
     if (listH < S(120)) listH = S(120);
@@ -3909,15 +3922,16 @@ static void layout_upd(void) {
         MoveWindow(s_updStat, sx, r1 + S(2), sw, S(20), TRUE);
     }
 
-    /* 第二行：下发 / 生效 / 重启 / 删除，右侧是本次目标提示 */
+    /* 第二行：下发 / 生效 / 执行脚本 / 重启 / 删除，右侧是本次目标提示 */
     int r2 = r1 + S(30);
-    HWND btns[4];
+    HWND btns[5];
     btns[0] = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_START);
     btns[1] = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_APPLY);
-    btns[2] = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_REBOOT);
-    btns[3] = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_DEL);
+    btns[2] = GetDlgItem(s_pageUpd, IDC_LMS_BTN_SCR_EXEC);
+    btns[3] = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_REBOOT);
+    btns[4] = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_DEL);
     int bx = px;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         if (btns[i]) MoveWindow(btns[i], bx, r2, S(96), S(32), TRUE);
         bx += S(96) + S(8);
     }
@@ -3928,23 +3942,53 @@ static void layout_upd(void) {
         MoveWindow(s_updScopeHint, hx, r2 + S(7), hw, S(20), TRUE);
     }
 
-    /* 第三行：说明文字 */
+    /* 第三行：脚本来源（传送到学生机后执行 / 直接用学生机上的本地脚本） */
+    int r3 = r2 + S(40);
+    int sx = px;
+    HWND c;
+    if (s_scrModeTrans) MoveWindow(s_scrModeTrans, sx, r3, S(84), S(22), TRUE);
+    sx += S(88);
+    if (s_scrModeLocal) MoveWindow(s_scrModeLocal, sx, r3, S(118), S(22), TRUE);
+    sx += S(122);
+    if ((c = GetDlgItem(s_pageUpd, IDC_LMS_BTN_SCR_PICK))) MoveWindow(c, sx, r3 - S(2), S(96), S(26), TRUE);
+    sx += S(102);
+    if (s_scrInfo) MoveWindow(s_scrInfo, sx, r3 + S(1), pr - sx > S(120) ? pr - sx : S(120), S(20), TRUE);
+
+    /* 第四行：本地脚本路径 + 期望校验值（仅本地模式可见，位置照常算） */
+    int r4 = r3 + S(28);
+    if ((c = GetDlgItem(s_pageUpd, IDC_LMS_SCR_PATH_LBL))) MoveWindow(c, px, r4 + S(2), S(64), S(20), TRUE);
+    int p1 = px + S(68);
+    if (s_scrLocalPath) MoveWindow(s_scrLocalPath, p1, r4, S(340), S(24), TRUE);
+    int p2 = p1 + S(348);
+    if ((c = GetDlgItem(s_pageUpd, IDC_LMS_SCR_SHA_LBL))) MoveWindow(c, p2, r4 + S(2), S(76), S(20), TRUE);
+    p2 += S(80);
+    if (s_scrLocalSha) MoveWindow(s_scrLocalSha, p2, r4, pr - p2 > S(120) ? pr - p2 : S(120), S(24), TRUE);
+
+    /* 第五行：脚本参数 + 超时 */
+    int r5 = r4 + S(28);
+    if ((c = GetDlgItem(s_pageUpd, IDC_LMS_SCR_ARGS_LBL))) MoveWindow(c, px, r5 + S(2), S(64), S(20), TRUE);
+    if (s_scrArgs) MoveWindow(s_scrArgs, px + S(68), r5, S(340), S(24), TRUE);
+    int t1 = px + S(68) + S(348);
+    if ((c = GetDlgItem(s_pageUpd, IDC_LMS_SCR_TIMEOUT_LBL))) MoveWindow(c, t1, r5 + S(2), S(76), S(20), TRUE);
+    if (s_scrTimeout) MoveWindow(s_scrTimeout, t1 + S(80), r5, S(64), S(24), TRUE);
+
+    /* 第六行：说明文字 */
     HWND hint = GetDlgItem(s_pageUpd, IDC_LMS_UPD_HINT);
-    if (hint) MoveWindow(hint, px, r2 + S(38), pr - px, S(18), TRUE);
+    if (hint) MoveWindow(hint, px, r5 + S(28), pr - px, S(18), TRUE);
 
     /* 列宽按可用宽度重算，窗口拉宽后不留大片空白 */
     if (s_updList) {
         int avail = W - m * 2 - S(4);
         int sum = 0;
-        for (int i = 0; i < 7; i++) sum += s_updColW[i];
+        for (int i = 0; i < 8; i++) sum += s_updColW[i];
         int used = 0;
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 7; i++) {
             int cw = MulDiv(s_updColW[i], avail, sum);
             ListView_SetColumnWidth(s_updList, i, cw);
             used += cw;
         }
         int last = avail - used;
-        ListView_SetColumnWidth(s_updList, 6, last > S(76) ? last : S(76));
+        ListView_SetColumnWidth(s_updList, 7, last > S(120) ? last : S(120));
     }
 }
 
@@ -3961,9 +4005,9 @@ static void build_upd(HWND page) {
     SendMessageW(s_updList, WM_SETFONT, (WPARAM)s_font, TRUE);
     style_list(s_updList);
 
-    const WCHAR* cn[7] = { L"机器名", L"IP", L"班级 / 姓名", L"版本", L"架构",
-                           L"更新状态", L"重启 / 关机 / 唤醒" };
-    for (int i = 0; i < 7; i++) {
+    const WCHAR* cn[8] = { L"机器名", L"IP", L"班级 / 姓名", L"版本", L"架构",
+                           L"更新状态", L"重启 / 关机 / 唤醒", L"脚本状态" };
+    for (int i = 0; i < 8; i++) {
         LVCOLUMNW c;
         ZeroMemory(&c, sizeof(c));
         c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
@@ -3983,15 +4027,37 @@ static void build_upd(HWND page) {
 
     mk_button_kind(page, IDC_LMS_BTN_UPD_START, L"下发", 0, 0, 96, 32, BTN_PRIMARY);
     mk_button(page, IDC_LMS_BTN_UPD_APPLY,  L"生效", 0, 0, 96, 32);
+    mk_button_kind(page, IDC_LMS_BTN_SCR_EXEC, L"执行脚本", 0, 0, 96, 32, BTN_PRIMARY);
     mk_button(page, IDC_LMS_BTN_UPD_REBOOT, L"重启", 0, 0, 96, 32);
     mk_button(page, IDC_LMS_BTN_UPD_DEL,    L"删除", 0, 0, 96, 32);
+
+    /* 脚本来源与参数：传送模式先「下发」把脚本送到学生机、再点执行；
+       本地模式直接对学生机上已有的脚本路径下发执行指令（可选校验值比对）。
+       模式单选互斥由 scr_mode_sync 显式同步，不依赖 BS_AUTORADIOBUTTON 分组。 */
+    s_scrModeTrans = mk_radio(page, IDC_LMS_SCR_MODE_TRANS, L"传送脚本", 0, 0, 84, 22);
+    s_scrModeLocal = mk_radio(page, IDC_LMS_SCR_MODE_LOCAL, L"学生机本地脚本", 0, 0, 118, 22);
+    SendMessageW(s_scrModeTrans, BM_SETCHECK, BST_CHECKED, 0);
+    mk_button(page, IDC_LMS_BTN_SCR_PICK, L"选择脚本…", 0, 0, 96, 26);
+    s_scrInfo = mk_label_ex(page, IDC_LMS_SCR_INFO, L"未选择脚本", 0, 0, 300, 20, 2);
+
+    mk_label_ex(page, IDC_LMS_SCR_PATH_LBL, L"本地路径", 0, 0, 64, 20, 1);
+    s_scrLocalPath = mk_edit(page, IDC_LMS_SCR_LOCAL_PATH, 0, 0, 340, 24, 0);
+    mk_label_ex(page, IDC_LMS_SCR_SHA_LBL, L"期望校验值", 0, 0, 76, 20, 1);
+    s_scrLocalSha = mk_edit(page, IDC_LMS_SCR_LOCAL_SHA, 0, 0, 200, 24, 0);
+
+    mk_label_ex(page, IDC_LMS_SCR_ARGS_LBL, L"脚本参数", 0, 0, 64, 20, 1);
+    s_scrArgs = mk_edit(page, IDC_LMS_SCR_ARGS, 0, 0, 340, 24, 0);
+    mk_label_ex(page, IDC_LMS_SCR_TIMEOUT_LBL, L"超时（秒）", 0, 0, 76, 20, 1);
+    s_scrTimeout = mk_edit(page, IDC_LMS_SCR_TIMEOUT, 0, 0, 64, 24, ES_NUMBER);
+    SetWindowTextW(s_scrTimeout, L"120");
 
     s_updStat = mk_label_ex(page, IDC_LMS_UPD_STAT, L"", 0, 0, 420, 20, 2);
     s_updScopeHint = mk_label_ex(page, IDC_LMS_UPD_SCOPE_HINT, L"", 0, 0, 300, 20, 3);
     mk_label_ex(page, IDC_LMS_UPD_HINT,
-        L"「下发」只传安装包，点「生效」才装；「重启」会重启整台电脑（签到中禁用）；"
-        L"关机和单台重启走列表右键；「删除」只清列表，不动学生机。",
+        L"「下发」只传安装包，点「生效」才装；「执行脚本」以管理员权限运行（传送脚本先下发再执行，签到中禁用）；"
+        L"「重启」会重启整台电脑（签到中禁用）；关机和单台重启走列表右键；「删除」只清列表，不动学生机。",
         0, 0, 700, 18, 3);
+    scr_mode_sync();   /* 默认传送模式：本地路径行先藏起来 */
 }
 
 /* ------------------------------------------------------------------ */
@@ -4138,6 +4204,23 @@ static void upd_state_text(const lms_peer_info_t* p, WCHAR* out, int cch) {
     out[cch - 1] = L'\0';
 }
 
+static void scr_state_text(const lms_peer_info_t* p, WCHAR* out, int cch) {
+    out[0] = L'\0';
+    if (p->scr_info[0]) { u2w(p->scr_info, out, cch); return; }
+
+    switch (p->scr_state) {
+    case LMS_SCR_QUEUED:   wcscpy(out, L"已排上"); break;
+    case LMS_SCR_SENDING:  _snwprintf(out, cch, L"传送 %d%%", p->scr_pct); break;
+    case LMS_SCR_READY:    wcscpy(out, L"待执行"); break;
+    case LMS_SCR_RUNNING:  wcscpy(out, L"执行中"); break;
+    case LMS_SCR_DONE:     wcscpy(out, L"已完成"); break;
+    case LMS_SCR_FAILED:   wcscpy(out, L"失败"); break;
+    case LMS_SCR_SKIPPED:  wcscpy(out, L"跳过"); break;
+    default:               wcscpy(out, L"—"); break;
+    }
+    out[cch - 1] = L'\0';
+}
+
 static int upd_find_row(const char* ip) {
     WCHAR wip[64] = L"";
     u2w(ip, wip, 64);
@@ -4175,7 +4258,7 @@ static void upd_scope_sync(void) {
             wcscpy(w, L"未勾选机器：勾选后按钮可用，或切到「全部」");
         }
         w[191] = L'\0';
-        if (att && wcslen(w) + 10 < 192) wcscat(w, L" · 签到中重启禁用");
+        if (att && wcslen(w) + 18 < 192) wcscat(w, L" · 签到中重启与执行脚本禁用");
 
         WCHAR cur[192] = L"";
         GetWindowTextW(s_updScopeHint, cur, 192);
@@ -4189,6 +4272,8 @@ static void upd_scope_sync(void) {
     if ((b = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_DEL)))    EnableWindow(b, can);
     /* 签到中不允许重启：按钮直接置灰，避免老师点了才被告知 */
     if ((b = GetDlgItem(s_pageUpd, IDC_LMS_BTN_UPD_REBOOT))) EnableWindow(b, can && !att);
+    /* 执行脚本同理：管理员权限跑脚本会动学生机，签到中禁用 */
+    if ((b = GetDlgItem(s_pageUpd, IDC_LMS_BTN_SCR_EXEC))) EnableWindow(b, can && !att);
 }
 
 /* 每秒刷一次。做增量更新而不是清空重建——重建会丢掉选中项，
@@ -4342,12 +4427,16 @@ static void upd_fill(void) {
             if (r->reboot_state != LMS_RB_IDLE && r->reboot_info[0])
                 u2w(r->reboot_info, wr, 128);
             ListView_SetItemText(s_updList, i, 6, wr);
+
+            scr_state_text(r, w, 128);
+            ListView_SetItemText(s_updList, i, 7, w);
         } else {
             /* 本次运行里没连上过（从设备表读出来的老记录）：没有运行态可显示 */
             ListView_SetItemText(s_updList, i, 3, L"—");
             ListView_SetItemText(s_updList, i, 4, L"—");
             ListView_SetItemText(s_updList, i, 5, L"离线");
             ListView_SetItemText(s_updList, i, 6, L"—");
+            ListView_SetItemText(s_updList, i, 7, L"—");
         }
     }
 
@@ -4385,6 +4474,17 @@ static void upd_fill(void) {
             wb[127] = L'\0';
             if (wcslen(st) + wcslen(wb) < 448) wcscat(st, wb);
         }
+        {
+            int qp = 0, rdy2 = 0, run2 = 0, dn2 = 0, fl2 = 0, sk2 = 0;
+            lms_teacher_script_stats(&qp, &rdy2, &run2, &dn2, &fl2, &sk2);
+            if (qp || rdy2 || run2 || dn2 || fl2) {
+                WCHAR sb2[160];
+                _snwprintf(sb2, 160, L" · 脚本待执行 %d · 执行中 %d · 成功 %d · 失败 %d",
+                           rdy2, run2, dn2, fl2);
+                sb2[159] = L'\0';
+                if (wcslen(st) + wcslen(sb2) < 448) wcscat(st, sb2);
+            }
+        }
         SetWindowTextW(s_updStat, st);
     }
 
@@ -4406,6 +4506,8 @@ static void upd_fill(void) {
         if (!pk[0]) wcscpy(pk, L"未选择安装包");
         SetWindowTextW(s_updPkgInfo, pk);
     }
+
+    scr_sync_info();
 }
 
 /* 点列头排序后调一次：行号顺序变了，s_updRowOn 要重算，
@@ -4555,6 +4657,264 @@ static void upd_apply(bool all) {
     if (r <= 0) {
         MessageBoxW(s_hwnd, L"没有处于「待生效」状态的机器。",
                     L"无法生效", MB_ICONINFORMATION);
+        return;
+    }
+    upd_fill();
+}
+
+/* ------------------------------------------------------------------ */
+/* 批量执行脚本                                                        */
+/* ------------------------------------------------------------------ */
+
+/* 当前模式：本地优先判定。「传送」单选点击后由 scr_mode_sync 显式纠正互斥，
+   不依赖 BS_AUTORADIOBUTTON 自带分组（两颗单选不在同一 WS_GROUP 里）。 */
+static bool scr_mode_local(void) {
+    return s_scrModeLocal &&
+           SendMessageW(s_scrModeLocal, BM_GETCHECK, 0, 0) == BST_CHECKED;
+}
+
+static void scr_sync_info(void) {
+    if (!s_scrInfo) return;
+    WCHAR w[320] = L"";
+    if (scr_mode_local()) {
+        WCHAR p[512] = L"";
+        if (s_scrLocalPath) GetWindowTextW(s_scrLocalPath, p, 512);
+        if (p[0]) _snwprintf(w, 320, L"本地脚本：%ls", p);
+        else wcscpy(w, L"本地模式：填写学生机上的脚本路径，如 D:\\tools\\check.ps1");
+    } else {
+        const lms_script_pkg_t* pk = lms_script_pkg();
+        if (pk) {
+            WCHAR wn[160] = L"";
+            u2w(pk->name[0] ? pk->name : "(script)", wn, 160);
+            _snwprintf(w, 320, L"%ls（%lld 字节）", wn, pk->size);
+        }
+        else wcscpy(w, L"未选择脚本（传送模式需先选择）");
+    }
+    w[319] = L'\0';
+    WCHAR cur[320] = L"";
+    GetWindowTextW(s_scrInfo, cur, 320);
+    if (wcscmp(cur, w) != 0) SetWindowTextW(s_scrInfo, w);
+}
+
+static void scr_mode_sync(void) {
+    bool local = scr_mode_local();
+    if (local) {
+        if (s_scrModeTrans) SendMessageW(s_scrModeTrans, BM_SETCHECK, BST_UNCHECKED, 0);
+    } else {
+        if (s_scrModeTrans) SendMessageW(s_scrModeTrans, BM_SETCHECK, BST_CHECKED, 0);
+        if (s_scrModeLocal) SendMessageW(s_scrModeLocal, BM_SETCHECK, BST_UNCHECKED, 0);
+    }
+    int vis = local ? SW_SHOW : SW_HIDE;
+    static const int ids[] = { IDC_LMS_SCR_LOCAL_PATH, IDC_LMS_SCR_LOCAL_SHA,
+                               IDC_LMS_SCR_PATH_LBL, IDC_LMS_SCR_SHA_LBL };
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        HWND c = s_pageUpd ? GetDlgItem(s_pageUpd, ids[i]) : NULL;
+        if (c) ShowWindow(c, vis);
+    }
+    HWND pick = s_pageUpd ? GetDlgItem(s_pageUpd, IDC_LMS_BTN_SCR_PICK) : NULL;
+    if (pick) EnableWindow(pick, !local);
+    scr_sync_info();
+}
+
+/* 编辑框文本（宽→UTF-8）。控件不存在时返回空串。 */
+static void scr_get_edit(HWND h, char* out, int cap) {
+    out[0] = '\0';
+    if (!h || cap <= 1) return;
+    WCHAR w[1024] = L"";
+    GetWindowTextW(h, w, 1024);
+    w2u(w, out, cap);
+}
+
+static int scr_timeout_get(void) {
+    WCHAR w[32] = L"";
+    if (s_scrTimeout) GetWindowTextW(s_scrTimeout, w, 32);
+    int t = _wtoi(w);
+    if (t < 1) t = 120;
+    if (t > 3600) t = 3600;
+    return t;
+}
+
+static void scr_pick(void) {
+    WCHAR file[MAX_PATH] = L"";
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = s_hwnd;
+    ofn.lpstrFilter = L"脚本文件 (*.ps1;*.bat;*.cmd)\0*.ps1;*.bat;*.cmd\0所有文件 (*.*)\0*.*\0\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.lpstrTitle = L"选择要传送到学生机执行的脚本";
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    char path[MAX_PATH * 2] = "";
+    w2u(file, path, sizeof(path));
+
+    char err[256] = "";
+    if (!lms_script_set_file(path, err, sizeof(err))) {
+        WCHAR we[512];
+        u2w(err[0] ? err : "无法使用这个文件", we, 512);
+        MessageBoxW(s_hwnd, we, L"脚本不可用", MB_ICONWARNING);
+        return;
+    }
+    scr_sync_info();
+}
+
+/* 下发到目标：传送模式真传文件（拉模式分块）；本地模式只把路径标记到
+   目标机（EXEC 时才带路径过去，老师填的期望校验值随标记走）。 */
+static void scr_send(bool all) {
+    char ips[LMS_MAX_PEERS][46];
+    int n = 0;
+    const char* ipp[LMS_MAX_PEERS];
+    for (int i = 0; i < LMS_MAX_PEERS; i++) ipp[i] = NULL;
+
+    if (!all) {
+        n = upd_collect(ips, LMS_MAX_PEERS);
+        if (n <= 0) {
+            MessageBoxW(s_hwnd,
+                L"执行方式是「选中」，但列表里还没勾选机器。\n\n"
+                L"先勾选机器，或把执行方式切到「全部」。",
+                L"没有目标", MB_ICONINFORMATION);
+            return;
+        }
+    }
+    for (int i = 0; i < n; i++) ipp[i] = ips[i];
+
+    int r;
+    if (scr_mode_local()) {
+        char path[1024] = "", sha[65] = "", verr[160] = "";
+        scr_get_edit(s_scrLocalPath, path, sizeof(path));
+        scr_get_edit(s_scrLocalSha, sha, sizeof(sha));
+        /* 校验值编辑框允许手抖带空格：两头剪掉 */
+        char* s = sha;
+        while (*s == ' ' || *s == '\t') s++;
+        if (s != sha) memmove(sha, s, strlen(s) + 1);
+        sha[strcspn(sha, " \t")] = '\0';
+
+        if (!lms_scr_local_path_ok(path, verr, sizeof(verr))) {
+            WCHAR we[384];
+            WCHAR werr[192] = L"";
+            u2w(verr, werr, 192);
+            _snwprintf(we, 384, L"%ls\n\n请填写学生机上的绝对路径，如 D:\\tools\\check.ps1", werr);
+            we[383] = L'\0';
+            MessageBoxW(s_hwnd, we, L"本地路径不合法", MB_ICONWARNING);
+            return;
+        }
+        r = lms_teacher_script_start_local(ipp, n, all, path, sha);
+        if (r == -1) {
+            MessageBoxW(s_hwnd, L"本地路径不合法，请检查后重试。", L"无法下发", MB_ICONWARNING);
+            return;
+        }
+        if (r == -3) {
+            MessageBoxW(s_hwnd, L"更新正在下发中，等它结束后再下发脚本。", L"无法下发", MB_ICONWARNING);
+            return;
+        }
+    } else {
+        if (!lms_script_pkg()) {
+            MessageBoxW(s_hwnd, L"还没有选择脚本。\n\n先点「选择脚本…」选一个 .ps1 / .bat / .cmd 文件。",
+                        L"无法下发", MB_ICONWARNING);
+            return;
+        }
+        r = lms_teacher_script_start(ipp, n, all);
+        if (r == -1) { MessageBoxW(s_hwnd, L"还没有选择脚本。", L"无法下发", MB_ICONWARNING); return; }
+        if (r == -2) { MessageBoxW(s_hwnd, L"脚本读取失败，请重新选择。", L"无法下发", MB_ICONWARNING); return; }
+        if (r == -3) { MessageBoxW(s_hwnd, L"更新正在下发中，等它结束后再下发脚本。", L"无法下发", MB_ICONWARNING); return; }
+    }
+
+    if (r == 0) {
+        MessageBoxW(s_hwnd, L"没有符合条件的机器（离线、未通过密钥校验或客户端过旧）。",
+                    L"未下发", MB_ICONINFORMATION);
+    }
+    upd_fill();
+}
+
+/* 「执行脚本」按钮：传送模式且一台待执行都没有时，点一次先下发传输，
+   传完再点一次才真正执行——与更新「下发/生效」两步式一致，避免误触直接跑。 */
+static void scr_exec_click(bool all) {
+    if (lms_teacher_attend_active()) {
+        MessageBoxW(s_hwnd,
+            L"签到进行中，不能执行脚本。\n\n"
+            L"脚本以管理员权限运行会改动学生机状态，请先结束本次签到。",
+            L"无法执行脚本", MB_ICONINFORMATION);
+        return;
+    }
+
+    bool local = scr_mode_local();
+
+    if (!local) {
+        int q = 0, rdy = 0, run = 0, dn = 0, fl = 0, sk = 0;
+        lms_teacher_script_stats(&q, &rdy, &run, &dn, &fl, &sk);
+        if (rdy <= 0) {
+            if (!lms_script_pkg()) {
+                MessageBoxW(s_hwnd, L"还没有选择脚本。\n\n先点「选择脚本…」选一个脚本文件。",
+                            L"无法执行", MB_ICONWARNING);
+                return;
+            }
+            if (MessageBoxW(s_hwnd,
+                    L"脚本还没下发到学生机。\n\n"
+                    L"确定先下发传输吗？下发完成后状态变为「待执行」，再点一次「执行脚本」才会运行。",
+                    L"先下发脚本", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                scr_send(all);
+            }
+            return;
+        }
+    }
+
+    char ips[LMS_MAX_PEERS][46];
+    int n = 0;
+    const char* ipp[LMS_MAX_PEERS];
+    for (int i = 0; i < LMS_MAX_PEERS; i++) ipp[i] = NULL;
+    if (!all) {
+        n = upd_collect(ips, LMS_MAX_PEERS);
+        if (n <= 0) {
+            MessageBoxW(s_hwnd,
+                L"执行方式是「选中」，但列表里还没勾选机器。\n\n"
+                L"先勾选机器，或把执行方式切到「全部」。",
+                L"没有目标", MB_ICONINFORMATION);
+            return;
+        }
+    }
+    for (int i = 0; i < n; i++) ipp[i] = ips[i];
+
+    int timeout = scr_timeout_get();
+    char args_u8[256] = "";
+    scr_get_edit(s_scrArgs, args_u8, sizeof(args_u8));
+
+    int cnt = n;
+    if (all) {
+        lms_peer_info_t rows[LMS_MAX_PEERS];
+        int pc = lms_teacher_snapshot(rows, LMS_MAX_PEERS);
+        cnt = 0;
+        for (int i = 0; i < pc; i++) if (rows[i].online) cnt++;
+    }
+
+    WCHAR name_w[512] = L"", args_w[256] = L"";
+    if (local) {
+        if (s_scrLocalPath) GetWindowTextW(s_scrLocalPath, name_w, 512);
+    } else {
+        const lms_script_pkg_t* pk = lms_script_pkg();
+        if (pk) u2w(pk->name, name_w, 512);
+    }
+    u2w(args_u8, args_w, 256);
+
+    WCHAR q[1024];
+    _snwprintf(q, 1024,
+               L"将以管理员权限在 %d 台学生机上执行：\n%ls\n参数：%ls\n超时：%d 秒\n\n确定执行？",
+               cnt, name_w[0] ? name_w : L"（未命名）",
+               args_w[0] ? args_w : L"（无）", timeout);
+    q[1023] = L'\0';
+    if (MessageBoxW(s_hwnd, q, L"执行脚本", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+
+    int r = lms_teacher_script_exec(ipp, n, all, timeout, args_u8);
+    if (r == 0) {
+        MessageBoxW(s_hwnd,
+            local ? L"没有可执行的机器。本地模式须先下发标记路径（状态显示「待执行（本地脚本）」）。"
+                  : L"没有可执行的机器。传送模式须状态为「待执行」后才能执行。",
+            L"无法执行", MB_ICONINFORMATION);
+        return;
+    }
+    if (r == -2) {
+        MessageBoxW(s_hwnd, L"签到进行中，不能执行脚本。", L"无法执行", MB_ICONINFORMATION);
         return;
     }
     upd_fill();
@@ -5283,6 +5643,10 @@ static LRESULT CALLBACK TeachProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_LMS_BTN_UPD_APPLY:  upd_apply(upd_scope_all()); return 0;
         case IDC_LMS_BTN_UPD_REBOOT: upd_reboot(upd_scope_all()); return 0;
         case IDC_LMS_BTN_UPD_DEL:    dev_delete(upd_scope_all()); return 0;
+        case IDC_LMS_BTN_SCR_PICK:   scr_pick(); return 0;
+        case IDC_LMS_BTN_SCR_EXEC:   scr_exec_click(upd_scope_all()); return 0;
+        case IDC_LMS_SCR_MODE_TRANS: scr_mode_sync(); return 0;
+        case IDC_LMS_SCR_MODE_LOCAL: scr_mode_sync(); return 0;
         default: break;
         }
         return 0;

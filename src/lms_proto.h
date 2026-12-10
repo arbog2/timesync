@@ -95,6 +95,34 @@
 #define LMS_T_UPD_ACK        "UPD_ACK"     /* 学生端：这一块写完，请求下一块 */
 #define LMS_T_UPD_RESULT     "UPD_RESULT"  /* 学生端：rejected/ready/applied/failed */
 
+/* ---- 批量执行脚本 ----
+   两种来源共用同一套执行帧，区别只在脚本文件怎么来：
+   - 传送模式（mode=trans）：老师选文件，复用更新的拉模式分块落盘并验签，
+     到 READY 后老师再点「执行脚本」，学生端回 EXEC 才跑；
+   - 本地模式（mode=local）：脚本已经在学生机上（同一路径），不传文件，
+     EXEC 直接带本地绝对路径，可选带期望 sha256 让学生端执行前比对。
+   单独用 SCRIPT_* 类型：老客户端不认识就丢弃，不会误执行。 */
+#define LMS_T_SCRIPT_BEGIN   "SCRIPT_BEGIN"  /* 传送模式：文件名/扩展名/大小/哈希/块数 */
+#define LMS_T_SCRIPT_CHUNK   "SCRIPT_CHUNK"  /* 一块 base64 数据 */
+#define LMS_T_SCRIPT_END     "SCRIPT_END"
+#define LMS_T_SCRIPT_ABORT   "SCRIPT_ABORT"  /* 教师端换脚本/取消 */
+#define LMS_T_SCRIPT_EXEC    "SCRIPT_EXEC"   /* 老师点「执行」后才发：mode/timeout/args(+本地path/sha256) */
+#define LMS_T_SCRIPT_ACK     "SCRIPT_ACK"    /* 学生端：这一块写完，请求下一块 */
+#define LMS_T_SCRIPT_RESULT  "SCRIPT_RESULT" /* 学生端：running/done/failed/rejected/timeout + exit/out/err/ch/sha */
+
+/* 脚本大小上限：合法脚本通常几十 KB，32MB 纯粹防填盘。两端共用同一常量。 */
+#define LMS_SCRIPT_MAX_SIZE  (32LL * 1024 * 1024)
+
+/* 单台机器的脚本状态（教师端 peer.scr_state），与更新状态码平行编号 */
+#define LMS_SCR_IDLE         0   /* 没有脚本任务 */
+#define LMS_SCR_QUEUED       1   /* 已排上（传送中等就绪 / 本地模式待执行） */
+#define LMS_SCR_SENDING      2   /* 传送中 */
+#define LMS_SCR_READY        3   /* 已下载校验通过，等老师点「执行」 */
+#define LMS_SCR_RUNNING      4   /* 执行指令已下发 */
+#define LMS_SCR_DONE         5   /* 执行完成（退出码 0） */
+#define LMS_SCR_FAILED       6   /* 执行失败 / 传输失败 / 超时 */
+#define LMS_SCR_SKIPPED      7   /* 客户端过旧 / 未授权 */
+
 /* 分块大小：16KB 原始数据 → base64 约 21.8KB，加上字段头仍远低于 64KB 帧限。
    再大就要拆帧，再小则每块的 RTT 占比过高。 */
 #define LMS_MAX_CHUNK        (16 * 1024)
@@ -162,10 +190,12 @@
 #define LMS_CAP_SHUTDOWN_OS  "shutdownos" /* 能执行整机关机（1.1.0 起） */
 #define LMS_CAP_RICHMSG      "richmsg"    /* 能收 MSG_RICH_*（富文本+图片） */
 #define LMS_CAP_HMAC         "hmac1"      /* 支持 HELLO 挑战应答与更新包 HMAC 验签 */
+#define LMS_CAP_SCRIPT       "script1"    /* 能收 SCRIPT_* 并以管理员方式执行脚本 */
 
 /* HMAC 子密钥派生标签（两端共用同一常量，防各自写错字符串导致互验不上） */
 #define LMS_AUTH_LABEL       "lms-auth-v1"  /* HELLO 挑战应答 */
 #define LMS_UPD_LABEL        "lms-upd-v1"   /* 更新包整包 HMAC */
+#define LMS_SCR_LABEL        "lms-script-v1" /* 脚本整包 HMAC（传送模式验签专用） */
 
 /* 富文本消息的规格上限。超过在教师端发送前就拦下，不发出去。
    图片不进正文流：卡片宽 400，图文混排会把图挤成一条缝；独立缩略图区

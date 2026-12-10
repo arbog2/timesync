@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include <windows.h>
+#include <shellapi.h>   /* ShellExecuteExW（runas 拉提权子进程） */
 #include <iphlpapi.h>
 #include <stdio.h>
 #include <string.h>
@@ -9,7 +10,9 @@
 
 #include "lms_agent.h"
 #include "lms_net.h"
+#include "lms_scrrun.h"
 #include "lms_guard.h"
+#include "service.h"
 #include "lms_rich.h"
 #include "util.h"
 #include "cguard.h"
@@ -756,18 +759,22 @@ static void upd_drop(void) {
 /* 更新包验签：用本机配置的共享密钥派生子密钥对落盘文件算 HMAC，
    与 BEGIN 登记的期望值比对（恒定时间巡行比）。token 为空或 BEGIN
    未带 hmac（老教师）一律判失败——验签是“包从哪来”的唯一凭证。 */
-static bool upd_verify_hmac(const char* path, const char* expect_hmac) {
+static bool file_verify_hmac(const char* path, const char* expect_hmac, const char* label) {
     if (!path || !path[0] || !expect_hmac || !expect_hmac[0]) return false;
     config_t snap;
     copy_cfg(&snap);
     if (!snap.link.token[0]) return false;
     unsigned char key[32];
     char actual[65] = "";
-    if (!lms_derive_key(snap.link.token, LMS_UPD_LABEL, key)) return false;
+    if (!lms_derive_key(snap.link.token, label, key)) return false;
     if (!util_hmac_sha256_file(path, key, 32, actual, sizeof(actual))) return false;
     unsigned diff = 0;
     for (int i = 0; i < 64; i++) diff |= (unsigned)(unsigned char)(actual[i] ^ expect_hmac[i]);
     return diff == 0;
+}
+
+static bool upd_verify_hmac(const char* path, const char* expect_hmac) {
+    return file_verify_hmac(path, expect_hmac, LMS_UPD_LABEL);
 }
 
 static void upd_on_begin(const char* payload) {
@@ -994,6 +1001,541 @@ static void upd_on_apply(const char* payload) {
     /* 交给 UI 线程走正常退出流程（写退出标记、停 worker、销毁窗口）。
        网络线程不能直接 DestroyWindow。 */
     if (a.hwnd) PostMessage(a.hwnd, WM_LMS_UPDATE_APPLY, 0, 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* 批量执行脚本：接收（传送模式）、验签、管理员执行                     */
+/* ------------------------------------------------------------------ */
+
+/* 与 s_upd 平行。传送模式：BEGIN→分块落 .part→END 验 sha+HMAC→READY，
+   等老师点「执行」收到 EXEC 才跑（与更新两步式一致）；
+   本地模式：不接收任何文件，EXEC 直接带学生机上的绝对路径。
+   执行本身不在网络线程做：起一个工作线程跑完，回执走 send_msg
+   （send_payload 内部有锁，线程安全）。 */
+static struct {
+    FILE*     f;
+    WCHAR     part[MAX_PATH * 2];
+    WCHAR     final[MAX_PATH * 2];
+    unsigned  id;
+    int       total;
+    int       chunk;
+    int       next;
+    long long size;
+    long long written;
+    char      sha256[65];
+    char      hmac[65];
+    char      name[128];
+    bool      ready;
+    volatile LONG running;   /* 1 = 执行工作线程在跑（防重入） */
+} s_scr;
+
+static void scr_result(unsigned id, const char* state, const char* reason,
+                       long exit_code, long dur_ms,
+                       const char* out, const char* err,
+                       const char* ch, const char* sha) {
+    lms_msg_t m;
+    lms_msg_init(&m, LMS_T_SCRIPT_RESULT);
+    lms_msg_add_int(&m, "id", (long long)id);
+    lms_msg_add(&m, "state", state);
+    if (reason && reason[0]) lms_msg_add(&m, "reason", reason);
+    if (exit_code != -1 || dur_ms > 0) lms_msg_add_int(&m, "exit", (long long)exit_code);
+    if (dur_ms > 0) lms_msg_add_int(&m, "dur", (long long)dur_ms);
+    if (out && out[0]) lms_msg_add(&m, "out", out);
+    if (err && err[0]) lms_msg_add(&m, "err", err);
+    if (ch && ch[0]) lms_msg_add(&m, "ch", ch);
+    if (sha && sha[0]) lms_msg_add(&m, "sha", sha);
+    send_msg(&m);
+    lms_msg_free(&m);
+}
+
+static void scr_ack_send(int seq, int pct) {
+    lms_msg_t m;
+    lms_msg_init(&m, LMS_T_SCRIPT_ACK);
+    lms_msg_add_int(&m, "id", (long long)s_scr.id);
+    lms_msg_add_int(&m, "seq", seq);
+    lms_msg_add_int(&m, "pct", pct);
+    send_msg(&m);
+    lms_msg_free(&m);
+}
+
+static bool scr_dir_w(WCHAR* out, int cch) {
+    WCHAR prog[MAX_PATH] = L"";
+    if (!GetEnvironmentVariableW(L"ProgramData", prog, MAX_PATH)) return false;
+    _snwprintf(out, cch, L"%s\\LANTimeSync", prog);
+    out[cch - 1] = L'\0';
+    CreateDirectoryW(out, NULL);
+    _snwprintf(out, cch, L"%s\\script", out);
+    out[cch - 1] = L'\0';
+    CreateDirectoryW(out, NULL);
+    return true;
+}
+
+static void scr_drop(void) {
+    if (s_scr.f) { fclose(s_scr.f); s_scr.f = NULL; }
+    if (s_scr.part[0]) DeleteFileW(s_scr.part);
+    if (s_scr.final[0]) DeleteFileW(s_scr.final);
+    memset(&s_scr, 0, sizeof(s_scr));
+}
+
+/* 文件名清洗：只保留纯文件名，非 [A-Za-z0-9._-] 一律下划线。
+   教师端传来的 name 不可信，含路径分隔符时直接剥掉目录部分。 */
+static void scr_sanitize_name(const char* in, char* out, int cap) {
+    out[0] = '\0';
+    if (!in || cap <= 1) return;
+    const char* base = in;
+    for (const char* p = in; *p; p++)
+        if (*p == '\\' || *p == '/') base = p + 1;
+    int n = 0;
+    for (const char* p = base; *p && n < cap - 1; p++) {
+        unsigned char c = (unsigned char)*p;
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c >= 0x80;
+        out[n++] = ok ? *p : '_';
+    }
+    out[n] = '\0';
+    /* 去掉开头的点（防隐藏文件语义） */
+    while (out[0] == '.') memmove(out, out + 1, strlen(out));
+}
+
+static void scr_on_begin(const char* payload) {
+    unsigned id = (unsigned)lms_msg_get_int(payload, "id", 0);
+    char name[256] = "", ext[16] = "", sha[65] = "", hmac[65] = "";
+    lms_msg_get(payload, "name", name, sizeof(name));
+    lms_msg_get(payload, "ext", ext, sizeof(ext));
+    lms_msg_get(payload, "sha256", sha, sizeof(sha));
+    lms_msg_get(payload, "hmac", hmac, sizeof(hmac));
+
+    if (!a.teacher_ok) {
+        scr_result(id, "rejected", "教师未通过密钥校验", -1, 0, NULL, NULL, NULL, NULL);
+        return;
+    }
+    if (s_scr.running) {
+        scr_result(id, "rejected", "脚本正在执行中", -1, 0, NULL, NULL, NULL, NULL);
+        return;
+    }
+    int total = lms_msg_get_int(payload, "total", 0);
+    int chunk = lms_msg_get_int(payload, "chunk", LMS_MAX_CHUNK);
+    long long size = lms_msg_get_int(payload, "size", 0);
+
+    char clean[128] = "";
+    scr_sanitize_name(name, clean, sizeof(clean));
+
+    WCHAR wname[MAX_PATH] = L"";
+    u2w_(clean, wname, MAX_PATH);
+    bool ext_ok = lms_scr_path_is_script(wname);
+
+    if (id == 0 || total <= 0 || chunk <= 0 || chunk > LMS_MAX_CHUNK ||
+        size <= 0 || size > LMS_SCRIPT_MAX_SIZE || !sha[0] || !hmac[0] ||
+        !clean[0] || !ext_ok ||
+        total != (int)((size + chunk - 1) / chunk)) {
+        scr_result(id, "rejected", "脚本信息不完整或超出上限", -1, 0, NULL, NULL, NULL, NULL);
+        return;
+    }
+
+    scr_drop();
+
+    WCHAR dir[MAX_PATH * 2] = L"";
+    if (!scr_dir_w(dir, MAX_PATH * 2)) {
+        scr_result(id, "rejected", "读不到 ProgramData", -1, 0, NULL, NULL, NULL, NULL);
+        return;
+    }
+
+    WCHAR part[MAX_PATH * 2] = L"", fin[MAX_PATH * 2] = L"";
+    _snwprintf(part, MAX_PATH * 2, L"%s\\%s.part", dir, wname);
+    part[MAX_PATH * 2 - 1] = L'\0';
+    _snwprintf(fin, MAX_PATH * 2, L"%s\\%s", dir, wname);
+    fin[MAX_PATH * 2 - 1] = L'\0';
+
+    if (_wfopen_s(&s_scr.f, part, L"wb") != 0 || !s_scr.f) {
+        s_scr.f = NULL;
+        scr_result(id, "failed", "无法写入脚本目录", -1, 0, NULL, NULL, NULL, NULL);
+        return;
+    }
+    wcscpy(s_scr.part, part);
+    wcscpy(s_scr.final, fin);
+
+    s_scr.id = id;
+    s_scr.total = total;
+    s_scr.chunk = chunk;
+    s_scr.next = 0;
+    s_scr.size = size;
+    s_scr.written = 0;
+    util_utf8_copy(s_scr.sha256, sizeof(s_scr.sha256), sha);
+    util_utf8_copy(s_scr.hmac, sizeof(s_scr.hmac), hmac);
+    util_utf8_copy(s_scr.name, sizeof(s_scr.name), clean);
+    s_scr.ready = false;
+
+    LOG_INFO("lms: script recv start %s (%lld bytes, %d chunks)", clean, size, total);
+    scr_ack_send(-1, 0);
+}
+
+static void scr_on_chunk(const char* payload) {
+    if (!s_scr.f) return;
+
+    unsigned id = (unsigned)lms_msg_get_int(payload, "id", 0);
+    int seq = lms_msg_get_int(payload, "seq", -1);
+    if (id != s_scr.id) return;
+    if (seq < s_scr.next) { scr_ack_send(seq, (int)(s_scr.written * 100 / s_scr.size)); return; }
+    if (seq != s_scr.next) return;
+
+    static char b64[LMS_MAX_CHUNK * 2 + 8];
+    static unsigned char raw[LMS_MAX_CHUNK];
+    if (!lms_msg_get(payload, "data", b64, sizeof(b64))) {
+        scr_result(s_scr.id, "failed", "数据块超长", -1, 0, NULL, NULL, NULL, NULL);
+        scr_drop();
+        return;
+    }
+    int n = lms_b64_decode(b64, raw, sizeof(raw));
+    if (n <= 0) {
+        scr_result(s_scr.id, "failed", "数据块损坏", -1, 0, NULL, NULL, NULL, NULL);
+        scr_drop();
+        return;
+    }
+    if (fwrite(raw, 1, (size_t)n, s_scr.f) != (size_t)n) {
+        scr_result(s_scr.id, "failed", "写盘失败", -1, 0, NULL, NULL, NULL, NULL);
+        scr_drop();
+        return;
+    }
+
+    s_scr.written += n;
+    s_scr.next++;
+
+    int pct = s_scr.size > 0 ? (int)(s_scr.written * 100 / s_scr.size) : 0;
+    scr_ack_send(seq, pct);
+}
+
+static void scr_on_end(void) {
+    if (!s_scr.f) return;
+
+    fclose(s_scr.f);
+    s_scr.f = NULL;
+
+    if (s_scr.written != s_scr.size) {
+        scr_result(s_scr.id, "failed", "大小不符", -1, 0, NULL, NULL, NULL, NULL);
+        scr_drop();
+        return;
+    }
+
+    char path[MAX_PATH * 2] = "";
+    WideCharToMultiByte(CP_UTF8, 0, s_scr.part, -1, path, sizeof(path), NULL, NULL);
+
+    char sha[65] = "";
+    if (!util_sha256_file(path, sha, sizeof(sha)) || _stricmp(sha, s_scr.sha256) != 0) {
+        scr_result(s_scr.id, "failed", "校验值不符", -1, 0, NULL, NULL, NULL, NULL);
+        scr_drop();
+        return;
+    }
+    /* 整包 HMAC（脚本专用标签）：与更新包同理，这是"脚本从老师那来"的唯一凭证 */
+    if (!file_verify_hmac(path, s_scr.hmac, LMS_SCR_LABEL)) {
+        scr_result(s_scr.id, "failed", "签名校验不符", -1, 0, NULL, NULL, NULL, NULL);
+        LOG_WARN("lms: script hmac mismatch, refusing file");
+        scr_drop();
+        return;
+    }
+
+    /* .part → 正式名（先删旧文件：新一次传送同名脚本时覆盖） */
+    DeleteFileW(s_scr.final);
+    if (!MoveFileW(s_scr.part, s_scr.final)) {
+        scr_result(s_scr.id, "failed", "保存脚本失败", -1, 0, NULL, NULL, NULL, NULL);
+        scr_drop();
+        return;
+    }
+    s_scr.part[0] = L'\0';
+    s_scr.ready = true;
+
+    LOG_INFO("lms: script downloaded %s, waiting for exec", s_scr.name);
+    scr_result(s_scr.id, "ready", "", -1, 0, NULL, NULL, NULL, s_scr.sha256);
+}
+
+/* 执行工作线程参数：EXEC 时从 s_scr/报文中快照，之后网络线程可继续收帧 */
+typedef struct {
+    unsigned id;
+    int timeout_sec;
+    char args[256];
+    char path[MAX_PATH * 2];  /* UTF-8 脚本绝对路径 */
+    char sha[65];             /* 期望 sha256（trans 的登记值 / local 的可选期望） */
+    char hmac[65];            /* trans 才有 */
+    char mode[16];
+    char actual_sha[65];      /* 本机预检算出的实际值（审计回执；trans 验签也会复算） */
+    char ch[16];
+} scr_job_t;
+
+static void scr_job_finish(scr_job_t* job, lms_scr_run_t* r) {
+    const char* st = r->state[0] ? r->state : "failed";
+    scr_result(job->id, st, r->reason, r->exit_code, (long)r->dur_ms,
+               r->out, r->err, r->ch, r->sha256[0] ? r->sha256 : job->actual_sha);
+}
+
+static void scr_delete(const char* utf8_path) {
+    WCHAR w[MAX_PATH * 2] = L"";
+    u2w_(utf8_path, w, MAX_PATH * 2);
+    if (w[0]) DeleteFileW(w);
+}
+
+/* 等结果文件出现（服务通道）。返回 true 读到终态结果。 */
+static bool scr_wait_result(const char* res_path, DWORD deadline_tick,
+                            lms_scr_run_t* out) {
+    while (!a.stop) {
+        if (lms_scrun_read_result(res_path, out)) {
+            scr_delete(res_path);
+            return true;
+        }
+        if ((LONG)(GetTickCount() - deadline_tick) >= 0) return false;
+        Sleep(250);
+    }
+    return false;
+}
+
+static DWORD WINAPI scr_worker_proc(LPVOID param) {
+    scr_job_t* job = (scr_job_t*)param;
+    lms_scr_run_t res;
+    memset(&res, 0, sizeof(res));
+    _snprintf(res.state, sizeof(res.state), "failed");
+    res.exit_code = -1;
+    util_utf8_copy(res.ch, sizeof(res.ch), job->ch);
+    util_utf8_copy(res.sha256, sizeof(res.sha256), job->actual_sha);
+
+    if (strcmp(job->ch, "direct") == 0) {
+        /* 本进程已提权（极少数情况）：直接跑（服务/子进程已在 exec_request 里验过时略；
+           这里走 run_file 且 sha 已在 on_exec 预检比对过，trans 还重验了 HMAC）。 */
+        WCHAR wpath[MAX_PATH * 2] = L"";
+        u2w_(job->path, wpath, MAX_PATH * 2);
+        bool ok = lms_scrun_run_file(wpath, job->args, job->timeout_sec, &res);
+        if (!ok && !res.state[0]) _snprintf(res.state, sizeof(res.state), "failed");
+        util_utf8_copy(res.ch, sizeof(res.ch), "direct");
+        if (!res.sha256[0]) util_utf8_copy(res.sha256, sizeof(res.sha256), job->actual_sha);
+        scr_job_finish(job, &res);
+    } else {
+        /* 服务 / runas：写请求文件，通道侧验签+执行+结果文件 */
+        WCHAR dir[MAX_PATH * 2] = L"";
+        scr_dir_w(dir, MAX_PATH * 2);
+
+        char req_path[MAX_PATH * 2] = "", res_path[MAX_PATH * 2] = "";
+        {
+            WCHAR wrq[MAX_PATH * 2] = L"";
+            _snwprintf(wrq, MAX_PATH * 2, L"%s\\req-%u.txt", dir, job->id);
+            wrq[MAX_PATH * 2 - 1] = L'\0';
+            WideCharToMultiByte(CP_UTF8, 0, wrq, -1, req_path, sizeof(req_path), NULL, NULL);
+        }
+        if (!lms_scrun_result_path_for(req_path, res_path, sizeof(res_path))) {
+            _snprintf(res.reason, sizeof(res.reason), "内部路径错误");
+            scr_job_finish(job, &res);
+            goto done;
+        }
+        scr_delete(req_path);
+        scr_delete(res_path);
+
+        lms_scr_req_t req;
+        memset(&req, 0, sizeof(req));
+        req.id = job->id;
+        util_utf8_copy(req.path, sizeof(req.path), job->path);
+        util_utf8_copy(req.sha256, sizeof(req.sha256), job->sha);
+        util_utf8_copy(req.hmac, sizeof(req.hmac), job->hmac);
+        util_utf8_copy(req.label, sizeof(req.label),
+                       job->hmac[0] ? LMS_SCR_LABEL : "");
+        util_utf8_copy(req.mode, sizeof(req.mode), job->mode);
+        req.timeout_sec = job->timeout_sec;
+        util_utf8_copy(req.args, sizeof(req.args), job->args);
+
+        if (!lms_scrun_write_request(req_path, &req)) {
+            _snprintf(res.reason, sizeof(res.reason), "写执行请求失败");
+            scr_job_finish(job, &res);
+            goto done;
+        }
+
+        DWORD deadline = GetTickCount() + (DWORD)job->timeout_sec * 1000u + 90000u;
+
+        if (strcmp(job->ch, "service") == 0) {
+            if (scr_wait_result(res_path, deadline, &res)) {
+                if (!res.sha256[0])
+                    util_utf8_copy(res.sha256, sizeof(res.sha256), job->actual_sha);
+                scr_job_finish(job, &res);
+            } else {
+                _snprintf(res.state, sizeof(res.state), "failed");
+                _snprintf(res.reason, sizeof(res.reason), "服务通道无回执（服务可能已退出）");
+                scr_job_finish(job, &res);
+            }
+            scr_delete(req_path);
+        } else {  /* runas */
+            WCHAR self[MAX_PATH] = L"";
+            GetModuleFileNameW(NULL, self, MAX_PATH);
+
+            WCHAR wreq[MAX_PATH * 2] = L"";
+            u2w_(req_path, wreq, MAX_PATH * 2);
+            WCHAR params[MAX_PATH * 2 + 32] = L"";
+            _snwprintf(params, MAX_PATH * 2 + 32, L"--script-exec \"%s\"", wreq);
+            params[MAX_PATH * 2 + 31] = L'\0';
+
+            SHELLEXECUTEINFOW sei;
+            ZeroMemory(&sei, sizeof(sei));
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.lpVerb = L"runas";
+            sei.lpFile = self;
+            sei.lpParameters = params;
+            sei.nShow = SW_HIDE;
+
+            if (!ShellExecuteExW(&sei)) {
+                _snprintf(res.reason, sizeof(res.reason),
+                          "管理员授权被取消或启动失败");
+                scr_job_finish(job, &res);
+                scr_delete(req_path);
+                goto done;
+            }
+
+            bool got = false;
+            for (;;) {
+                DWORD remain = deadline > GetTickCount() ? deadline - GetTickCount() : 0;
+                DWORD slice = remain > 250 ? 250 : remain;
+                DWORD w = WaitForSingleObject(sei.hProcess, slice);
+                if (w == WAIT_OBJECT_0) {
+                    /* 进程结束：结果文件应该已落盘，再等最多 3 秒 */
+                    DWORD d2 = GetTickCount() + 3000;
+                    got = scr_wait_result(res_path, d2, &res);
+                    break;
+                }
+                if (GetTickCount() >= deadline) break;
+                if (lms_scrun_read_result(res_path, &res)) { got = true; scr_delete(res_path); break; }
+            }
+            if (got) {
+                if (!res.sha256[0])
+                    util_utf8_copy(res.sha256, sizeof(res.sha256), job->actual_sha);
+                scr_job_finish(job, &res);
+            } else {
+                TerminateProcess(sei.hProcess, 1001);
+                _snprintf(res.state, sizeof(res.state), "failed");
+                _snprintf(res.reason, sizeof(res.reason), "等待管理员授权超时");
+                scr_job_finish(job, &res);
+            }
+            CloseHandle(sei.hProcess);
+            scr_delete(req_path);
+        }
+    }
+
+done:
+    InterlockedExchange(&s_scr.running, 0);
+    free(job);
+    return 0;
+}
+
+static void scr_on_exec(const char* payload) {
+    unsigned id = (unsigned)lms_msg_get_int(payload, "id", 0);
+    char mode[16] = "", path[1024] = "", expect_sha[65] = "", args[256] = "";
+    lms_msg_get(payload, "mode", mode, sizeof(mode));
+    lms_msg_get(payload, "path", path, sizeof(path));
+    lms_msg_get(payload, "sha256", expect_sha, sizeof(expect_sha));
+    lms_msg_get(payload, "args", args, sizeof(args));
+    int timeout = lms_msg_get_int(payload, "timeout", 120);
+    if (timeout < 1) timeout = 120;
+    if (timeout > 3600) timeout = 3600;
+
+    if (!a.teacher_ok) {
+        scr_result(id, "rejected", "教师未通过密钥校验", -1, 0, NULL, NULL, NULL, NULL);
+        return;
+    }
+    if (InterlockedCompareExchange(&s_scr.running, 1, 0) != 0) {
+        scr_result(id, "rejected", "脚本正在执行中", -1, 0, NULL, NULL, NULL, NULL);
+        return;
+    }
+
+    scr_job_t* job = (scr_job_t*)calloc(1, sizeof(scr_job_t));
+    if (!job) {
+        InterlockedExchange(&s_scr.running, 0);
+        scr_result(id, "failed", "内存不足", -1, 0, NULL, NULL, NULL, NULL);
+        return;
+    }
+    job->id = id;
+    job->timeout_sec = timeout;
+    util_utf8_copy(job->args, sizeof(job->args), args);
+
+    bool local = (strcmp(mode, "local") == 0);
+    util_utf8_copy(job->mode, sizeof(job->mode), local ? "local" : "trans");
+
+    if (!local) {
+        /* 传送模式：必须是本机已校验就绪的那个脚本，且 id 对得上 */
+        if (!s_scr.ready || id != s_scr.id || !s_scr.final[0]) {
+            scr_result(id, "rejected", "未收到该脚本（未就绪）", -1, 0, NULL, NULL, NULL, NULL);
+            goto fail_job;
+        }
+        char fpath[MAX_PATH * 2] = "", sha[65] = "";
+        WideCharToMultiByte(CP_UTF8, 0, s_scr.final, -1, fpath, sizeof(fpath), NULL, NULL);
+        /* 执行前重验（READY 到点执行之间有窗口期，文件在学生可写目录里）：
+           sha 与 HMAC 各验一遍，任一不过拒执行。 */
+        if (!util_sha256_file(fpath, sha, sizeof(sha)) ||
+            _stricmp(sha, s_scr.sha256) != 0 ||
+            !file_verify_hmac(fpath, s_scr.hmac, LMS_SCR_LABEL)) {
+            scr_result(id, "rejected", "执行前校验不符，文件已被改动", -1, 0, NULL, NULL, NULL, NULL);
+            LOG_WARN("lms: script changed before exec, refuse to run");
+            goto fail_job;
+        }
+        util_utf8_copy(job->path, sizeof(job->path), fpath);
+        util_utf8_copy(job->sha, sizeof(job->sha), s_scr.sha256);
+        util_utf8_copy(job->hmac, sizeof(job->hmac), s_scr.hmac);
+        util_utf8_copy(job->actual_sha, sizeof(job->actual_sha), sha);
+    } else {
+        char err[128] = "";
+        if (!lms_scr_local_path_ok(path, err, sizeof(err))) {
+            char reason[192] = "";
+            _snprintf(reason, sizeof(reason), "本地路径不合法：%s", err);
+            scr_result(id, "rejected", reason, -1, 0, NULL, NULL, NULL, NULL);
+            goto fail_job;
+        }
+        WCHAR wpath[MAX_PATH * 2] = L"";
+        u2w_(path, wpath, MAX_PATH * 2);
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fa)) {
+            scr_result(id, "rejected", "本地脚本不存在", -1, 0, NULL, NULL, NULL, NULL);
+            goto fail_job;
+        }
+        if (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            scr_result(id, "rejected", "本地路径不是文件", -1, 0, NULL, NULL, NULL, NULL);
+            goto fail_job;
+        }
+        long long fsz = ((long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+        if (fsz <= 0 || fsz > LMS_SCRIPT_MAX_SIZE) {
+            scr_result(id, "rejected", "本地脚本大小超出上限", -1, 0, NULL, NULL, NULL, NULL);
+            goto fail_job;
+        }
+        char sha[65] = "";
+        if (!util_sha256_file(path, sha, sizeof(sha))) {
+            scr_result(id, "rejected", "读取本地脚本失败", -1, 0, NULL, NULL, NULL, NULL);
+            goto fail_job;
+        }
+        /* 期望 sha 非空（老师填了指纹）才比对；空则以实际值回执审计 */
+        if (expect_sha[0] && _stricmp(sha, expect_sha) != 0) {
+            scr_result(id, "rejected", "本地脚本校验不符（可能已被更换）", -1, 0, NULL, NULL, NULL, NULL);
+            goto fail_job;
+        }
+        util_utf8_copy(job->path, sizeof(job->path), path);
+        util_utf8_copy(job->sha, sizeof(job->sha), expect_sha);
+        job->hmac[0] = '\0';
+        util_utf8_copy(job->actual_sha, sizeof(job->actual_sha), sha);
+    }
+
+    /* 通道选择：已提权直跑 > SYSTEM 服务 > runas 弹窗授权 */
+    if (util_is_elevated()) {
+        util_utf8_copy(job->ch, sizeof(job->ch), "direct");
+    } else if (service_query_state() == SVC_RUNNING) {
+        util_utf8_copy(job->ch, sizeof(job->ch), "service");
+    } else {
+        util_utf8_copy(job->ch, sizeof(job->ch), "runas");
+    }
+
+    scr_result(id, "running", "", -1, 0, NULL, NULL, job->ch, job->actual_sha);
+
+    {
+        HANDLE th = CreateThread(NULL, 0, scr_worker_proc, job, 0, NULL);
+        if (!th) {
+            scr_result(id, "failed", "无法启动执行线程", -1, 0, NULL, NULL, NULL, NULL);
+            goto fail_job;
+        }
+        CloseHandle(th);
+    }
+    return;
+
+fail_job:
+    InterlockedExchange(&s_scr.running, 0);
+    free(job);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1481,6 +2023,16 @@ static void dispatch(const char* payload) {
         upd_drop();
         return;
     }
+    if (strcmp(type, LMS_T_SCRIPT_BEGIN) == 0) { scr_on_begin(payload); return; }
+    if (strcmp(type, LMS_T_SCRIPT_CHUNK) == 0) { scr_on_chunk(payload); return; }
+    if (strcmp(type, LMS_T_SCRIPT_END) == 0)   { scr_on_end(); return; }
+    if (strcmp(type, LMS_T_SCRIPT_EXEC) == 0)  { scr_on_exec(payload); return; }
+    if (strcmp(type, LMS_T_SCRIPT_ABORT) == 0) {
+        if (s_scr.id && !s_scr.running)
+            scr_result(s_scr.id, "failed", "教师端取消", -1, 0, NULL, NULL, NULL, NULL);
+        if (!s_scr.running) scr_drop();
+        return;
+    }
     if (strcmp(type, LMS_T_KICK) == 0) {
         disconnect("kicked");
         a.nextRetry = GetTickCount() + 15000;
@@ -1577,7 +2129,8 @@ static bool try_connect(void) {
     if (a.myMac[0]) lms_msg_add(&m, "mac", a.myMac);
     /* 能力声明：教师端据此判断能否保证撤回生效（老学生端不发这个字段） */
     lms_msg_add(&m, "cap", LMS_CAP_RECALL "," LMS_CAP_UPDATE "," LMS_CAP_REBOOT_OS
-                "," LMS_CAP_SHUTDOWN_OS "," LMS_CAP_RICHMSG "," LMS_CAP_HMAC);
+                "," LMS_CAP_SHUTDOWN_OS "," LMS_CAP_RICHMSG "," LMS_CAP_HMAC
+                "," LMS_CAP_SCRIPT);
     /* 进程启动时刻 + 本次开机时刻（unix 秒）：教师端判"整机重启完成"用。
        只看"断线又上线"会把网络抖动当成重启成功；只看进程启动时刻，
        客户端崩溃被看门狗拉回来也会被当成重启。两个都变才算真重启。 */

@@ -20,6 +20,7 @@
 #include "trayguard.h"
 #include "netguard.h"
 #include "lms_agent.h"
+#include "lms_scrrun.h"
 #include "lms_guard.h"
 #include "lms_notify.h"
 
@@ -72,6 +73,9 @@ void service_on_run(void) {
     /* 反向看门狗：托盘进程（用户会话里那个）被杀时把它拉回来。
        服务自己的失败恢复动作只保服务自己，这一层补上另一半。 */
     trayguard_start();
+    /* 批量脚本的管理员通道（服务优先）：轮询脚本目录认领请求文件执行。
+       token 在服务启动时快照——改共享密钥需重启服务，与其它守护一致。 */
+    lms_scrun_service_start(g_cfg.link.token);
     HANDLE th = CreateThread(NULL, 0, service_worker, NULL, 0, NULL);
     if (!th) {
         LOG_ERROR("CreateThread failed err=%lu", GetLastError());
@@ -89,6 +93,7 @@ void service_on_run(void) {
     CloseHandle(th);
     /* 服务要停了：看门狗一起收掉，否则它会在服务停止后继续重启托盘 */
     trayguard_stop();
+    lms_scrun_service_stop();
     /* 网络防护守护也要停：它每 500ms 轮询设备树，不主动收会一直跑到
        进程被强杀，日志里最后几行就可能丢。 */
     netguard_stop();
@@ -334,6 +339,8 @@ int main(void) {
     WCHAR updPart[MAX_PATH * 2] = L"";
     WCHAR updTarget[MAX_PATH * 2] = L"";
     DWORD updParent = 0;
+    WCHAR scrReq[MAX_PATH * 2] = L"";   /* --script-exec 的请求文件 */
+    bool doScriptExec = false;
     for (int i = 1; i < nArgs; i++) {
         char b[128] = "";
         /* 参数超过缓冲区时 WideCharToMultiByte 返回 0 且不写入任何内容；
@@ -364,6 +371,11 @@ int main(void) {
         else if (strcmp(b, "--netlock-remove") == 0) mode = "netlock-remove";
         else if (strcmp(b, "--netlock-selftest") == 0) mode = "netlock-selftest";
         else if (strcmp(b, "--netlock-fix") == 0) mode = "netlock-fix";
+        else if (strcmp(b, "--script-exec") == 0 && i + 1 < nArgs) {
+            wcsncpy(scrReq, argvW[++i], MAX_PATH * 2 - 1);
+            scrReq[MAX_PATH * 2 - 1] = L'\0';
+            doScriptExec = true;
+        }
         else if (strcmp(b, "--config") == 0 && i + 1 < nArgs) {
             /* WideCharToMultiByte 空间不足时返回 0 且一个字节都不写。
                忽略返回值会让超过 MAX_PATH 的 --config 路径静默变成空串，
@@ -561,6 +573,19 @@ int main(void) {
         bool ok = netguard_fix_now();
         if (ok) LOG_INFO("netlock fix done");
         else    LOG_WARN("netlock fix incomplete (elevation required?)");
+        WSACleanup(); return ok ? 0 : 1;
+    }
+    /* 批量脚本 runas 通道：托盘 agent 用 ShellExecuteEx(runas) 拉起本模式，
+       在提权进程里验签并执行请求文件、结果落回结果文件后退出。
+       必须在单实例互斥体之前——与上面 netlock 系列同一理由。 */
+    if (doScriptExec) {
+        char req_u8[MAX_PATH * 2] = "";
+        if (WideCharToMultiByte(CP_UTF8, 0, scrReq, -1, req_u8, sizeof(req_u8), NULL, NULL) <= 0) {
+            WSACleanup(); return 1;
+        }
+        lms_scr_run_t res;
+        bool ok = lms_scrun_exec_request(req_u8, cfg.link.token, "runas", &res);
+        LOG_INFO("script-exec done state=%s exit=%d", res.state, res.exit_code);
         WSACleanup(); return ok ? 0 : 1;
     }
     // 提权子进程路径：ntp_enable/ntp_disable 内部会 runas 自身 --ntp-enable，

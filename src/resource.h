@@ -157,6 +157,20 @@
 #define IDC_LMS_UPD_SCOPE_ALL     1258
 #define IDC_LMS_UPD_SCOPE_SEL     1259
 #define IDC_LMS_UPD_SCOPE_HINT    1260
+/* 批量管理：执行脚本（模式单选 / 来源 / 参数 / 超时 / 执行按钮） */
+#define IDC_LMS_SCR_MODE_TRANS    1269
+#define IDC_LMS_SCR_MODE_LOCAL    1270
+#define IDC_LMS_BTN_SCR_PICK      1271
+#define IDC_LMS_SCR_INFO          1272
+#define IDC_LMS_SCR_LOCAL_PATH    1273
+#define IDC_LMS_SCR_LOCAL_SHA     1274
+#define IDC_LMS_SCR_ARGS          1275
+#define IDC_LMS_SCR_TIMEOUT       1276
+#define IDC_LMS_BTN_SCR_EXEC      1277
+#define IDC_LMS_SCR_PATH_LBL      1278
+#define IDC_LMS_SCR_SHA_LBL       1279
+#define IDC_LMS_SCR_ARGS_LBL      1280
+#define IDC_LMS_SCR_TIMEOUT_LBL   1281
 /* 消息类型：一次消息 / 常驻消息 */
 #define IDC_LMS_MSG_ONCE           1254
 #define IDC_LMS_MSG_PIN            1255
